@@ -748,7 +748,99 @@ tailscale status --json 2>/dev/null | jq -c '{state: .BackendState, auth: (.Auth
                         IconImage { anchors.centerIn: parent; width: 16; height: 16; source: modelData.icon }
                     }
                 }
-                Item { visible: SystemTray.items.values.length > 0; width: root.barWidth; height: 7
+                EmberButton {
+                    id: nightLight
+                    width: root.barWidth
+                    height: 28
+                    chrome: false
+                    compact: true
+                    iconSize: 16
+                    glyph: stateText === "paused" ? "󰏤" : "󰖙"
+                    glyphColor: stateText === "scheduled" ? root.amber : root.muted
+
+                    property string stateText: ""
+                    property bool actionFailed: false
+                    property bool showHint: false
+                    readonly property string hint: {
+                        if (actionFailed) return "Could not change Night Light";
+                        if (stateText === "paused") return "Night Light paused · Click to resume";
+                        if (stateText === "scheduled") return "Pause Night Light for 1 hour";
+                        return "Night Light unavailable";
+                    }
+
+                    Accessible.role: Accessible.Button
+                    Accessible.name: hint
+                    Accessible.onPressAction: togglePause()
+                    onPressed: togglePause()
+                    onHoveredChanged: {
+                        if (hovered) hintDelay.restart();
+                        else {
+                            hintDelay.stop();
+                            showHint = false;
+                        }
+                    }
+
+                    function togglePause() {
+                        if (nightLightCommand.running || stateText === "" || stateText === "unavailable") return;
+                        actionFailed = false;
+                        runAction("toggle");
+                    }
+
+                    function runAction(action) {
+                        if (!nightLightCommand.running)
+                            nightLightCommand.exec(["sh", Quickshell.shellPath("hyprsunset-pause.sh"), action]);
+                    }
+
+                    Process {
+                        id: nightLightCommand
+                        stdout: StdioCollector {
+                            onStreamFinished: {
+                                const status = text.trim();
+                                if (status !== "") nightLight.stateText = status;
+                            }
+                        }
+                        onExited: (exitCode, exitStatus) => {
+                            if (exitCode !== 0 || exitStatus !== 0) nightLight.actionFailed = true;
+                        }
+                    }
+                    Timer {
+                        interval: 10000
+                        running: true
+                        repeat: true
+                        triggeredOnStart: true
+                        onTriggered: nightLight.runAction("status")
+                    }
+                    Timer {
+                        id: hintDelay
+                        interval: 400
+                        onTriggered: nightLight.showHint = true
+                    }
+                    PopupWindow {
+                        anchor.item: nightLight
+                        anchor.edges: Edges.Right
+                        anchor.gravity: Edges.Right
+                        anchor.margins.right: 4
+                        mask: Region {}
+                        visible: nightLight.showHint
+                        implicitWidth: nightLightHint.implicitWidth + 18
+                        implicitHeight: nightLightHint.implicitHeight + 12
+                        color: root.surfaceRaised
+                        Rectangle {
+                            anchors.fill: parent
+                            color: "transparent"
+                            border.color: root.outline
+                            Text {
+                                id: nightLightHint
+                                anchors.centerIn: parent
+                                text: nightLight.hint
+                                color: root.rose
+                                font.family: root.uiFont
+                                font.pixelSize: 12
+                            }
+                        }
+                    }
+                }
+                Item { width: root.barWidth; height: 7
                     Rectangle { width: 20; height: 1; color: root.outline; anchors.centerIn: parent }
                 }
                 EmberButton { width: root.barWidth; height: 32; glyph: root.ethernetIcon(); glyphColor: root.ethernetState === "connected" ? root.rose : root.muted; iconSize: 15; chrome: false; compact: true; onPressed: root.toggle("networkOpen") }
