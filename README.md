@@ -12,7 +12,8 @@
 
 ### Captured configuration
 
-- Hyprland Lua config and helper modules, Hyprlock, Hyprpaper, and media status
+- Hyprland Lua config and helper modules, Hyprlock, Hyprpaper, Hyprsunset
+  (started by its packaged `hyprsunset.service` user unit), and media status
   script.
 - Kitty, btop, Fish, and Fastfetch config, including referenced theme files
   and logo.
