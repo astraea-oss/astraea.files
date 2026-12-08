@@ -26,6 +26,14 @@ The network panel's Tailscale section needs `tailscale` and `jq`. Run
 `sudo tailscale set --operator=$USER --accept-dns=false` once so the panel can
 control it without a password; MagicDNS stays off because it clashes with PIA's DNS.
 
+### Quickshell tray
+
+The arrow under the tray opens an overflow popout. Click **Edit** in it, then
+click icons to move them between the bar and the popout (middle-click also
+works). Hidden icons are saved to `~/.config/quickshell/tray.ini`, which is not
+captured here. The Night Light pause button only shows while the
+`hyprsunset.conf` schedule is filtering, or while it is paused.
+
 ### Machine-specific notes
 
 display modes until you add monitor blocks based on `hyprctl monitors`. Several
