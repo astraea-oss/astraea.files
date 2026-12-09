@@ -1282,7 +1282,7 @@ tailscale status --json 2>/dev/null | jq -c '{state: .BackendState, auth: (.Auth
                                     Rectangle { visible: notificationRow.critical; color: root.ember; radius: 2; implicitWidth: criticalLabel.implicitWidth + 10; implicitHeight: criticalLabel.implicitHeight + 2
                                         Text { id: criticalLabel; anchors.centerIn: parent; text: "CRITICAL"; color: "white"; font.family: root.uiFont; font.bold: true; font.pixelSize: 9 }
                                     }
-                                    Text { text: root.notificationTimestamp(root.notificationTimes[notificationRow.modelData.id] || Number(notificationRow.modelData.hints["x-edge-kvm-posted-ms"]) || 0); color: root.statusText; font.family: root.uiFont; font.pixelSize: 9 }
+                                    Text { text: root.notificationTimestamp(notificationRow.modelData && notificationRow.modelData.hints ? root.notificationTimes[notificationRow.modelData.id] || Number(notificationRow.modelData.hints["x-edge-kvm-posted-ms"]) || 0 : 0); color: root.statusText; font.family: root.uiFont; font.pixelSize: 9 }
                                 }
                                 Text { text: notificationRow.modelData.summary; textFormat: Text.PlainText; color: root.rose; font.family: root.uiFont; font.bold: true; font.pixelSize: 12; Layout.fillWidth: true; wrapMode: Text.Wrap }
                                 Text {
