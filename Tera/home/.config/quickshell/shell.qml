@@ -48,7 +48,10 @@ ShellRoot {
     property alias dnd: notificationState.dnd
     property bool mediaOpen: false
     property bool calendarOpen: false
-    property bool powerOpen: false
+    property bool trayOverflowOpen: false
+    // While on, a plain click on any tray icon moves it in or out of the popout.
+    property bool trayEditing: false
+    onTrayOverflowOpenChanged: if (!trayOverflowOpen) trayEditing = false
     property bool launcherOpen: false
     property string launcherQuery: ""
     property int launcherIndex: 0
@@ -316,7 +319,7 @@ ShellRoot {
                 .replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, "&")
         });
     }
-    function closePanels() { controlOpen = false; audioOpen = false; networkOpen = false; bluetoothOpen = false; notificationsOpen = notificationsPinned; mediaOpen = false; calendarOpen = false; powerOpen = false }
+    function closePanels() { controlOpen = false; audioOpen = false; networkOpen = false; bluetoothOpen = false; notificationsOpen = notificationsPinned; mediaOpen = false; calendarOpen = false; trayOverflowOpen = false }
     function toggle(panelName) {
         let next = !root[panelName];
         closePanels();
@@ -335,6 +338,29 @@ ShellRoot {
             app.execute();
         root.launcherOpen = false;
         root.launcherQuery = "";
+    }
+
+    // Tray icons moved into the overflow popout, keyed by StatusNotifier id.
+    // Middle-click an icon (in the bar or the popout) to move it across.
+    Settings {
+        id: trayPrefs
+        location: "file:///home/tera/.config/quickshell/tray.ini"
+        category: "ember-tray"
+        // JSON list of ids; a var list does not survive the ini round trip.
+        property string hiddenJson: "[]"
+    }
+    readonly property var trayHiddenIds: {
+        try { let v = JSON.parse(trayPrefs.hiddenJson); return Array.isArray(v) ? v : []; }
+        catch (e) { return []; }
+    }
+    readonly property var trayItems: SystemTray.items.values
+    readonly property var trayShown: trayItems.filter(i => trayHiddenIds.indexOf(i.id) < 0)
+    readonly property var trayHidden: trayItems.filter(i => trayHiddenIds.indexOf(i.id) >= 0)
+    function toggleTrayHidden(id) {
+        let hidden = trayHiddenIds.slice();
+        let at = hidden.indexOf(id);
+        if (at >= 0) hidden.splice(at, 1); else hidden.push(id);
+        trayPrefs.hiddenJson = JSON.stringify(hidden);
     }
 
     Settings {
@@ -726,32 +752,16 @@ tailscale status --json 2>/dev/null | jq -c '{state: .BackendState, auth: (.Auth
             Column {
                 anchors { bottom: parent.bottom; horizontalCenter: parent.horizontalCenter; bottomMargin: 6 }
                 spacing: 1
-                Repeater { model: SystemTray.items
-                    delegate: MouseArea {
-                        id: trayButton
-                        required property var modelData
-                        width: root.barWidth; height: 28; hoverEnabled: true
-                        acceptedButtons: Qt.LeftButton | Qt.RightButton
-                        function openNativeMenu() {
-                            if (!modelData.hasMenu) return;
-                            let point = trayButton.mapToItem(null, trayButton.width, 0);
-                            modelData.display(bar, point.x, point.y);
-                        }
-                        onClicked: function(mouse) {
-                            if (mouse.button === Qt.LeftButton) {
-                                if (modelData.onlyMenu) trayButton.openNativeMenu();
-                                else modelData.activate();
-                            } else if (mouse.button === Qt.RightButton) {
-                                trayButton.openNativeMenu();
-                            }
-                        }
-                        IconImage { anchors.centerIn: parent; width: 16; height: 16; source: modelData.icon }
-                    }
+                Repeater { model: root.trayShown
+                    delegate: EmberTrayIcon { required property int index; item: root.trayShown[index]; width: root.barWidth; shell: root; menuWindow: bar }
                 }
                 EmberButton {
                     id: nightLight
                     width: root.barWidth
                     height: 28
+                    // Only shown while hyprsunset's schedule is filtering or
+                    // paused; the script reads the times from hyprsunset.conf.
+                    visible: stateText === "scheduled" || stateText === "paused"
                     chrome: false
                     compact: true
                     iconSize: 16
@@ -840,14 +850,101 @@ tailscale status --json 2>/dev/null | jq -c '{state: .BackendState, auth: (.Auth
                         }
                     }
                 }
+                EmberButton {
+                    id: trayOverflowButton
+                    width: root.barWidth
+                    height: 22
+                    chrome: false
+                    compact: true
+                    iconSize: 14
+                    glyph: root.trayOverflowOpen ? "󰅁" : "󰅂"
+                    glyphColor: root.trayOverflowOpen ? root.rose : root.muted
+                    active: root.trayOverflowOpen
+                    onPressed: root.toggle("trayOverflowOpen")
+
+                    PopupWindow {
+                        id: trayOverflow
+                        anchor.item: trayOverflowButton
+                        anchor.edges: Edges.Right | Edges.Bottom
+                        anchor.gravity: Edges.Right | Edges.Top
+                        anchor.margins.right: -4
+                        visible: root.trayOverflowOpen
+                        implicitWidth: Math.max(trayGrid.visible ? trayGrid.implicitWidth : 0, trayOverflowHint.visible ? trayOverflowHint.implicitWidth : 0, trayEditButton.width) + 16
+                        implicitHeight: trayOverflowColumn.implicitHeight + 16
+                        color: root.surface
+                        Rectangle {
+                            anchors.fill: parent
+                            color: "transparent"
+                            border.color: root.outline
+                            Column {
+                                id: trayOverflowColumn
+                                anchors { left: parent.left; top: parent.top; margins: 8 }
+                                spacing: 6
+                                Grid {
+                                    id: trayGrid
+                                    visible: root.trayHidden.length > 0
+                                    columns: Math.min(4, Math.max(1, root.trayHidden.length))
+                                    spacing: 0
+                                    Repeater { model: root.trayHidden
+                                        delegate: EmberTrayIcon { required property int index; item: root.trayHidden[index]; width: 32; height: 30; shell: root; menuWindow: trayOverflow }
+                                    }
+                                }
+                                Text {
+                                    id: trayOverflowHint
+                                    text: root.trayEditing
+                                        ? "Click icons here or in\nthe bar to move them"
+                                        : (root.trayHidden.length > 0 ? "" : "No hidden icons")
+                                    visible: text.length > 0
+                                    color: root.trayEditing ? root.rose : root.muted
+                                    font.family: root.uiFont
+                                    font.pixelSize: 10
+                                }
+                                EmberButton {
+                                    id: trayEditButton
+                                    glyph: root.trayEditing ? "󰄬" : "󰏫"
+                                    label: root.trayEditing ? "Done" : "Edit"
+                                    iconSize: 12
+                                    compact: true
+                                    active: root.trayEditing
+                                    onPressed: root.trayEditing = !root.trayEditing
+                                }
+                            }
+                        }
+                    }
+                }
                 Item { width: root.barWidth; height: 7
                     Rectangle { width: 20; height: 1; color: root.outline; anchors.centerIn: parent }
                 }
                 EmberButton { width: root.barWidth; height: 32; glyph: root.ethernetIcon(); glyphColor: root.ethernetState === "connected" ? root.rose : root.muted; iconSize: 15; chrome: false; compact: true; onPressed: root.toggle("networkOpen") }
                 EmberButton { width: root.barWidth; height: 32; glyph: "󰂯"; glyphColor: root.bluetooth === "Bluetooth on" ? root.rose : root.muted; iconSize: 14; chrome: false; compact: true; onPressed: root.toggle("bluetoothOpen") }
                 EmberButton { width: root.barWidth; height: 32; glyph: root.volumeIcon(); glyphColor: root.rose; iconSize: 14; chrome: false; compact: true; onPressed: root.toggle("audioOpen") }
-                EmberButton { width: root.barWidth; height: 32; glyph: root.dnd ? "󰂛" : "󰂚"; label: root.visibleNotificationHistory.length > 0 ? root.visibleNotificationHistory.length : ""; glyphColor: root.muted; iconSize: 14; chrome: false; compact: true; onPressed: root.toggle("notificationsOpen") }
-                EmberButton { width: root.barWidth; height: 32; glyph: "󰐥"; glyphColor: root.hot; iconSize: 14; chrome: false; compact: true; onPressed: root.toggle("powerOpen") }
+                EmberButton {
+                    id: bellButton
+                    readonly property int count: root.visibleNotificationHistory.length
+                    width: root.barWidth; height: 34
+                    glyph: root.dnd ? "󰂛" : "󰂚"; glyphColor: root.muted; iconSize: 18
+                    chrome: false; compact: true
+                    onPressed: root.toggle("notificationsOpen")
+                    // Count badge on the bell's top-right corner.
+                    Rectangle {
+                        visible: bellButton.count > 0
+                        x: Math.min(parent.width - width - 2, parent.width / 2 + 2)
+                        y: 4
+                        height: 13
+                        width: Math.max(height, bellBadgeText.implicitWidth + 6)
+                        radius: height / 2
+                        color: root.hot
+                        Text {
+                            id: bellBadgeText
+                            anchors.centerIn: parent
+                            text: bellButton.count > 99 ? "99+" : bellButton.count
+                            color: root.ink
+                            font.family: root.uiFont
+                            font.bold: true
+                            font.pixelSize: 9
+                        }
+                    }
+                }
             }
         }
     }
@@ -1185,7 +1282,7 @@ tailscale status --json 2>/dev/null | jq -c '{state: .BackendState, auth: (.Auth
                                     Rectangle { visible: notificationRow.critical; color: root.ember; radius: 2; implicitWidth: criticalLabel.implicitWidth + 10; implicitHeight: criticalLabel.implicitHeight + 2
                                         Text { id: criticalLabel; anchors.centerIn: parent; text: "CRITICAL"; color: "white"; font.family: root.uiFont; font.bold: true; font.pixelSize: 9 }
                                     }
-                                    Text { text: root.notificationTimestamp(root.notificationTimes[notificationRow.modelData.id] || Number(notificationRow.modelData.hints["x-edge-kvm-posted-ms"]) || 0); color: root.statusText; font.family: root.uiFont; font.pixelSize: 9 }
+                                    Text { text: root.notificationTimestamp(notificationRow.modelData && notificationRow.modelData.hints ? root.notificationTimes[notificationRow.modelData.id] || Number(notificationRow.modelData.hints["x-edge-kvm-posted-ms"]) || 0 : 0); color: root.statusText; font.family: root.uiFont; font.pixelSize: 9 }
                                 }
                                 Text { text: notificationRow.modelData.summary; textFormat: Text.PlainText; color: root.rose; font.family: root.uiFont; font.bold: true; font.pixelSize: 12; Layout.fillWidth: true; wrapMode: Text.Wrap }
                                 Text {
@@ -1448,20 +1545,6 @@ tailscale status --json 2>/dev/null | jq -c '{state: .BackendState, auth: (.Auth
                     EmberButton { glyph: "󰐊"; label: "Play / pause"; glyphColor: root.hot; onPressed: root.run("playerctl play-pause") }
                     EmberButton { glyph: "󰒭"; onPressed: root.run("playerctl next") }
                 }
-            }
-        }
-    }
-
-    PanelWindow {
-        visible: root.powerOpen; screen: bar.screen; anchors { top: true; left: true }
-        margins { left: root.panelLeft } exclusiveZone: 0; focusable: false; implicitWidth: 300; implicitHeight: 250; color: "transparent"
-        Rectangle { anchors.fill: parent; radius: 8; color: "#f018040a"; border.color: root.outline
-            ColumnLayout { anchors.fill: parent; anchors.margins: 18; spacing: 8
-                Text { text: "SESSION"; color: root.hot; font.family: root.uiFont; font.bold: true; font.pixelSize: 13 }
-                EmberButton { glyph: "󰤄"; label: "Lock"; Layout.fillWidth: true; onPressed: root.launch("hyprlock") }
-                EmberButton { glyph: "󰜉"; label: "Log out"; Layout.fillWidth: true; onPressed: root.run("hyprctl dispatch 'hl.dsp.exit()'") }
-                EmberButton { glyph: "󰑓"; label: "Reboot"; Layout.fillWidth: true; onPressed: root.run("systemctl reboot") }
-                EmberButton { glyph: "󰐥"; label: "Power off"; Layout.fillWidth: true; glyphColor: root.hot; onPressed: root.run("systemctl poweroff") }
             }
         }
     }
