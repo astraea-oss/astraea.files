@@ -306,6 +306,15 @@ hl.window_rule({
     opacity = "1.0 override 1.0 override",
 })
 
+-- Wargaming.net Game Center (Steam/Proton launcher) should float, not tile.
+hl.window_rule({
+    name = "wargaming-game-center-float",
+    match = { class = "^steam_app_1407200$", title = "^Wargaming\\.net Game Center$" },
+    float = true,
+    center = true,
+    opacity = "1.0 override 1.0 override",
+})
+
 -- Endfield's login UI is a separate Wine window, not a scrolling column.
 hl.window_rule({
     name = "endfield-login-popup",
