@@ -427,12 +427,72 @@ ShellRoot {
             let devices = [];
             for (let i = 0; i < lines.length; i++) {
                 let fields = lines[i].split("|");
+                // Skip nameless broadcasters (bluetoothctl names them after their address).
+                if (fields.length >= 4 && fields[3] !== "yes" && fields[0].replace(/-/g, ":") === fields[1]) continue;
                 if (fields.length >= 4) devices.push({ name: fields[0], address: fields[1], connected: fields[2] === "yes", paired: fields[3] === "yes" });
             }
             root.bluetoothDevices = devices;
         }}
         running: true
     }
+    // Pairing runs in one long-lived interactive bluetoothctl session so its
+    // agent stays registered through pairing, trust, connect and bonding.
+    // (One-shot `bluetoothctl pair` exits early and the bond never stuck.)
+    property string btPairAddress: ""
+    property string btPairName: ""
+    property string btPairPasskey: ""
+    property string btPairStatus: ""
+    property string btPairStage: ""
+    function bluetoothPair(address, name) {
+        if (bluetoothPairRunner.running) return;
+        btPairAddress = address; btPairName = name; btPairPasskey = ""; btPairStage = "pair";
+        btPairStatus = "Pairing… keep the device in pairing mode";
+        bluetoothPairRunner.running = true;
+        bluetoothPairTimeout.restart();
+    }
+    function btPairSend(text) { bluetoothPairRunner.write(text + "\n"); }
+    function btPairFinish(status) {
+        btPairStatus = status; btPairPasskey = ""; btPairStage = "";
+        bluetoothPairTimeout.stop();
+        if (bluetoothPairRunner.running) btPairSend("quit");
+        bluetoothPairKill.restart();
+    }
+    Process {
+        id: bluetoothPairRunner
+        command: ["bluetoothctl"]
+        stdinEnabled: true
+        onStarted: { root.btPairSend("default-agent"); root.btPairSend("pair " + root.btPairAddress); }
+        stdout: SplitParser { onRead: data => {
+            let parts = data.replace(/\x1b\[[0-9;]*[A-Za-z]/g, "").replace(/[\x01\x02\b]/g, "").split("\r");
+            let line = parts[parts.length - 1].replace(/^\s*\[[^\]]*\]>\s*/, "").trim();
+            if (!line) return;
+            let key = line.match(/passkey:?\s*(\d{4,6})/i) || line.match(/PIN code:?\s*(\d{4,6})/i);
+            if (key) {
+                root.btPairPasskey = key[1];
+                root.btPairStatus = /confirm/i.test(line) ? "Confirm this code matches the device" : "Type the code on " + root.btPairName + ", then press Enter";
+            }
+            // The pairing was started from this panel, so accept the agent's yes/no prompts.
+            if (/\(yes\/no\)/.test(line)) root.btPairSend("yes");
+            if (/Failed to pair/.test(line)) root.btPairFinish(line.replace(/.*Failed to pair:\s*(org\.bluez\.Error\.)?/, "Pairing failed: "));
+            else if (/Pairing successful/.test(line) && root.btPairStage === "pair") {
+                root.btPairStage = "connect"; root.btPairPasskey = ""; root.btPairStatus = "Paired · connecting…";
+                root.btPairSend("trust " + root.btPairAddress); root.btPairSend("connect " + root.btPairAddress);
+            }
+            else if (root.btPairStage === "connect" && /Connection successful|Failed to connect/.test(line)) {
+                root.btPairStage = "verify"; root.btPairSend("info " + root.btPairAddress);
+            }
+            else if (root.btPairStage === "verify" && /^Bonded:/.test(line))
+                root.btPairFinish(/yes/.test(line) ? "Connected · ready to use" : "Paired but not bonded · try again");
+        } }
+        onRunningChanged: if (!running) {
+            if (root.btPairStage !== "") { root.btPairStage = ""; root.btPairPasskey = ""; root.btPairStatus = "Pairing stopped unexpectedly"; }
+            bluetoothPairTimeout.stop();
+            if (!bluetoothDevicePoll.running) bluetoothDevicePoll.running = true;
+        }
+    }
+    Timer { id: bluetoothPairTimeout; interval: 90000; onTriggered: root.btPairFinish("Pairing timed out") }
+    // Fallback if bluetoothctl ignores "quit".
+    Timer { id: bluetoothPairKill; interval: 3000; onTriggered: if (bluetoothPairRunner.running) bluetoothPairRunner.signal(15) }
     Process {
         id: bluetoothScanRunner
         command: ["bluetoothctl", "--timeout", "8", "scan", "on"]
@@ -1518,10 +1578,14 @@ tailscale status --json 2>/dev/null | jq -c '{state: .BackendState, auth: (.Auth
     }
 
     PanelWindow {
+        id: bluetoothPanel
         visible: root.bluetoothOpen; screen: bar.screen; anchors { top: true; left: true }
-        margins { left: root.panelLeft } exclusiveZone: 0; focusable: false; implicitWidth: 286; implicitHeight: 232; color: "transparent"
+        margins { left: root.panelLeft } exclusiveZone: 0; focusable: false; implicitWidth: 286; color: "transparent"
+        // Grow with the device list; past the screen height, scroll instead.
+        implicitHeight: Math.min(bluetoothColumn.implicitHeight + 28, bluetoothPanel.screen ? bluetoothPanel.screen.height - 40 : 800)
         Rectangle { anchors.fill: parent; radius: 0; color: "#f00e0207"; border.color: "transparent"
-            ColumnLayout { anchors.fill: parent; anchors.margins: 14; spacing: 8
+            Flickable { anchors.fill: parent; anchors.margins: 14; clip: true; contentWidth: width; contentHeight: bluetoothColumn.implicitHeight; boundsBehavior: Flickable.StopAtBounds
+            ColumnLayout { id: bluetoothColumn; width: parent.width; spacing: 8
                 Text { text: "BLUETOOTH"; color: root.hot; font.family: root.uiFont; font.bold: true; font.pixelSize: 12 }
                 Text { text: root.bluetooth; color: root.rose; font.family: root.uiFont; font.pixelSize: 15 }
                 EmberToggle { label: "Bluetooth radio"; detail: root.bluetooth === "Bluetooth on" ? "Ready to connect devices" : "Turn on to connect devices"; checked: root.bluetooth === "Bluetooth on"; onToggled: root.run(root.bluetooth === "Bluetooth on" ? "bluetoothctl power off" : "rfkill unblock bluetooth && bluetoothctl power on") }
@@ -1532,11 +1596,20 @@ tailscale status --json 2>/dev/null | jq -c '{state: .BackendState, auth: (.Auth
                         label: modelData.name
                         detail: modelData.connected ? "Connected · click to disconnect" : modelData.paired ? "Paired · click to connect" : "Nearby · click to pair"
                         checked: modelData.connected
-                        onToggled: root.run(modelData.connected ? "bluetoothctl disconnect " + modelData.address : modelData.paired ? "bluetoothctl connect " + modelData.address : "bluetoothctl pair " + modelData.address + " && bluetoothctl trust " + modelData.address + " && bluetoothctl connect " + modelData.address)
+                        onToggled: modelData.connected ? root.run("bluetoothctl disconnect " + modelData.address) : modelData.paired ? root.run("bluetoothctl connect " + modelData.address) : root.bluetoothPair(modelData.address, modelData.name)
                     }
+                }
+                Rectangle { visible: root.btPairStatus.length > 0; Layout.fillWidth: true; implicitHeight: pairInfo.implicitHeight + 16; color: "transparent"; border.color: root.outline
+                    ColumnLayout { id: pairInfo; anchors { left: parent.left; right: parent.right; top: parent.top; margins: 8 } spacing: 4
+                        Text { text: root.btPairName.toUpperCase(); color: root.muted; font.family: root.uiFont; font.pixelSize: 10; font.bold: true }
+                        Text { visible: root.btPairPasskey.length > 0; text: root.btPairPasskey; color: root.hot; font.family: root.uiFont; font.pixelSize: 26; font.bold: true; font.letterSpacing: 4 }
+                        Text { text: root.btPairStatus + (bluetoothPairRunner.running ? "" : "  · click to dismiss"); color: root.rose; font.family: root.uiFont; font.pixelSize: 11; wrapMode: Text.Wrap; Layout.fillWidth: true }
+                    }
+                    MouseArea { anchors.fill: parent; enabled: !bluetoothPairRunner.running; onClicked: root.btPairStatus = "" }
                 }
                 Text { visible: root.bluetoothDevices.length === 0; text: root.bluetoothScanning ? "Looking for nearby devices…" : "No devices found"; color: root.muted; font.family: root.uiFont; font.pixelSize: 11 }
                 EmberButton { glyph: "󰑐"; label: root.bluetoothScanning ? "Scanning…" : "Scan for devices"; Layout.fillWidth: true; enabled: !root.bluetoothScanning && root.bluetooth === "Bluetooth on"; onPressed: bluetoothScanRunner.running = true }
+            }
             }
         }
     }
