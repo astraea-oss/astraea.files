@@ -72,6 +72,14 @@ ShellRoot {
     property string vpnState: "Disconnected"
     property string vpnRegion: "--"
     property string vpnAddress: "--"
+    // PIA's actual tunnel device: wgpia0 (WireGuard) or tun0/tunN (OpenVPN).
+    // Lets the panel catch the "app says Connected but there is no tunnel" state.
+    property string vpnInterface: "--"
+    // DNS health check through the tunnel: "ok <ms>ms" / "fail <status>" /
+    // timeout / notunnel / "--" (disconnected).
+    property string vpnDns: "--"
+    // External IP as seen from inside the VPN (piactl get vpnip).
+    property string vpnEgress: "--"
     property string pingLatency: "--"
     // Tailscale, filled by tailscalePoll. tsState is the daemon's BackendState
     // (Running, Stopped, NeedsLogin, Starting) or "Off" when tailscaled is down.
@@ -419,12 +427,72 @@ ShellRoot {
             let devices = [];
             for (let i = 0; i < lines.length; i++) {
                 let fields = lines[i].split("|");
+                // Skip nameless broadcasters (bluetoothctl names them after their address).
+                if (fields.length >= 4 && fields[3] !== "yes" && fields[0].replace(/-/g, ":") === fields[1]) continue;
                 if (fields.length >= 4) devices.push({ name: fields[0], address: fields[1], connected: fields[2] === "yes", paired: fields[3] === "yes" });
             }
             root.bluetoothDevices = devices;
         }}
         running: true
     }
+    // Pairing runs in one long-lived interactive bluetoothctl session so its
+    // agent stays registered through pairing, trust, connect and bonding.
+    // (One-shot `bluetoothctl pair` exits early and the bond never stuck.)
+    property string btPairAddress: ""
+    property string btPairName: ""
+    property string btPairPasskey: ""
+    property string btPairStatus: ""
+    property string btPairStage: ""
+    function bluetoothPair(address, name) {
+        if (bluetoothPairRunner.running) return;
+        btPairAddress = address; btPairName = name; btPairPasskey = ""; btPairStage = "pair";
+        btPairStatus = "Pairing… keep the device in pairing mode";
+        bluetoothPairRunner.running = true;
+        bluetoothPairTimeout.restart();
+    }
+    function btPairSend(text) { bluetoothPairRunner.write(text + "\n"); }
+    function btPairFinish(status) {
+        btPairStatus = status; btPairPasskey = ""; btPairStage = "";
+        bluetoothPairTimeout.stop();
+        if (bluetoothPairRunner.running) btPairSend("quit");
+        bluetoothPairKill.restart();
+    }
+    Process {
+        id: bluetoothPairRunner
+        command: ["bluetoothctl"]
+        stdinEnabled: true
+        onStarted: { root.btPairSend("default-agent"); root.btPairSend("pair " + root.btPairAddress); }
+        stdout: SplitParser { onRead: data => {
+            let parts = data.replace(/\x1b\[[0-9;]*[A-Za-z]/g, "").replace(/[\x01\x02\b]/g, "").split("\r");
+            let line = parts[parts.length - 1].replace(/^\s*\[[^\]]*\]>\s*/, "").trim();
+            if (!line) return;
+            let key = line.match(/passkey:?\s*(\d{4,6})/i) || line.match(/PIN code:?\s*(\d{4,6})/i);
+            if (key) {
+                root.btPairPasskey = key[1];
+                root.btPairStatus = /confirm/i.test(line) ? "Confirm this code matches the device" : "Type the code on " + root.btPairName + ", then press Enter";
+            }
+            // The pairing was started from this panel, so accept the agent's yes/no prompts.
+            if (/\(yes\/no\)/.test(line)) root.btPairSend("yes");
+            if (/Failed to pair/.test(line)) root.btPairFinish(line.replace(/.*Failed to pair:\s*(org\.bluez\.Error\.)?/, "Pairing failed: "));
+            else if (/Pairing successful/.test(line) && root.btPairStage === "pair") {
+                root.btPairStage = "connect"; root.btPairPasskey = ""; root.btPairStatus = "Paired · connecting…";
+                root.btPairSend("trust " + root.btPairAddress); root.btPairSend("connect " + root.btPairAddress);
+            }
+            else if (root.btPairStage === "connect" && /Connection successful|Failed to connect/.test(line)) {
+                root.btPairStage = "verify"; root.btPairSend("info " + root.btPairAddress);
+            }
+            else if (root.btPairStage === "verify" && /^Bonded:/.test(line))
+                root.btPairFinish(/yes/.test(line) ? "Connected · ready to use" : "Paired but not bonded · try again");
+        } }
+        onRunningChanged: if (!running) {
+            if (root.btPairStage !== "") { root.btPairStage = ""; root.btPairPasskey = ""; root.btPairStatus = "Pairing stopped unexpectedly"; }
+            bluetoothPairTimeout.stop();
+            if (!bluetoothDevicePoll.running) bluetoothDevicePoll.running = true;
+        }
+    }
+    Timer { id: bluetoothPairTimeout; interval: 90000; onTriggered: root.btPairFinish("Pairing timed out") }
+    // Fallback if bluetoothctl ignores "quit".
+    Timer { id: bluetoothPairKill; interval: 3000; onTriggered: if (bluetoothPairRunner.running) bluetoothPairRunner.signal(15) }
     Process {
         id: bluetoothScanRunner
         command: ["bluetoothctl", "--timeout", "8", "scan", "on"]
@@ -453,7 +521,11 @@ ShellRoot {
     }
     Process {
         id: networkDetailsPoll
-        command: ["sh", "-c", "lan=$(ip route show default 2>/dev/null | awk '/default/ {for(i=1;i<=NF;i++) if($i==\"dev\") {print $(i+1); exit}}'); lanname=$(nmcli -g GENERAL.CONNECTION device show \"$lan\" 2>/dev/null | head -1); lanstate=$(nmcli -t -f DEVICE,STATE device status 2>/dev/null | awk -F: -v dev=\"$lan\" '$1==dev {print $2; exit}'); lanip=$(ip -4 -o addr show dev \"$lan\" scope global 2>/dev/null | awk '{print $4; exit}'); gw=$(ip route show default 2>/dev/null | awk '/default/ {print $3; exit}'); vpnstate=$(piactl get connectionstate 2>/dev/null || echo Disconnected); vpnregion=$(piactl get region 2>/dev/null || echo --); vpnip=$(ip -4 -o addr show dev tun0 scope global 2>/dev/null | awk '{print $4; exit}'); latency=$(ping -n -c 1 -W 1 1.1.1.1 2>/dev/null | awk '/time=/ {match($0, /time=[0-9.]+/); value=substr($0, RSTART, RLENGTH); sub(\"time=\", \"\", value); print value \" ms\"; exit}'); printf '%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n' \"$lan\" \"$lanname\" \"$lanstate\" \"$lanip\" \"$gw\" \"$vpnstate\" \"$vpnregion\" \"$vpnip\" \"$latency\"" ]
+        // Line order matters (indexes parsed below): lan, name, state, ip, gw,
+        // vpnstate, region, vpnaddr, latency, vpndev, dnsstate, egress ip.
+        // vpndev is PIA's tunnel device, whichever protocol it used:
+        // wgpia0 = WireGuard, tun0/tunN = OpenVPN. Don't hardcode one.
+        command: ["sh", "-c", "lan=$(ip route show default 2>/dev/null | awk '/default/ {for(i=1;i<=NF;i++) if($i==\"dev\") {print $(i+1); exit}}'); lanname=$(landom=$(nmcli -t -f DHCP4 device show \"$lan\" 2>/dev/null | awk -F' = ' '$1 ~ /:domain_name$/ {print $2; exit}'); lanspeed=$(cat /sys/class/net/$lan/speed 2>/dev/null); [ \"$lanspeed\" = \"1000\" ] && lanspeed=\"1 GbE\"; [ -n \"$lanspeed\" ] && [ \"$lanspeed\" != \"1 GbE\" ] && lanspeed=\"$lanspeed Mb/s\"; echo \"${landom:-Ethernet}${lanspeed:+ · $lanspeed}\"); lanstate=$(nmcli -t -f DEVICE,STATE device status 2>/dev/null | awk -F: -v dev=\"$lan\" '$1==dev {print $2; exit}'); lanip=$(ip -4 -o addr show dev \"$lan\" scope global 2>/dev/null | awk '{print $4; exit}'); gw=$(ip route show default 2>/dev/null | awk '/default/ {print $3; exit}'); vpnstate=$(piactl get connectionstate 2>/dev/null || echo Disconnected); vpnregion=$(piactl get region 2>/dev/null || echo --); vpndev=$(ip -o -4 addr show scope global 2>/dev/null | awk '$2==\"wgpia0\" || $2 ~ /^tun[0-9]+$/ {print $2; exit}'); if [ -n \"$vpndev\" ]; then vpnaddr=$(ip -4 -o addr show dev \"$vpndev\" scope global 2>/dev/null | awk '{print $4; exit}'); else vpnaddr=; fi; latency=$(ping -n -c 1 -W 1 1.1.1.1 2>/dev/null | awk '/time=/ {match($0, /time=[0-9.]+/); value=substr($0, RSTART, RLENGTH); sub(\"time=\", \"\", value); print value \" ms\"; exit}'); dnsstate='--'; if [ \"$vpnstate\" = \"Connected\" ]; then if [ -n \"$vpnaddr\" ]; then dout=$(dig +time=2 +tries=1 github.com @10.0.0.241 2>/dev/null); dnsst=$(printf '%s\\n' \"$dout\" | awk '/status:/ {print $4; exit}' | tr -d ','); dnsms=$(printf '%s\\n' \"$dout\" | awk '/Query time:/ {print $4; exit}'); if printf '%s\\n' \"$dout\" | grep -q 'ANSWER SECTION'; then dnsstate=\"ok ${dnsms}ms\"; elif [ -n \"$dnsms\" ]; then dnsstate=\"fail ${dnsst:-error}\"; else dnsstate=timeout; fi; else dnsstate=notunnel; fi; fi; vpnext=$(piactl get vpnip 2>/dev/null || echo --); printf '%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n' \"$lan\" \"$lanname\" \"$lanstate\" \"$lanip\" \"$gw\" \"$vpnstate\" \"$vpnregion\" \"$vpnaddr\" \"$latency\" \"$vpndev\" \"$dnsstate\" \"$vpnext\"" ]
         stdout: StdioCollector { onStreamFinished: {
             let lines = text.trim().split("\n");
             root.lanInterface = lines[0] || "--";
@@ -465,6 +537,9 @@ ShellRoot {
             root.vpnRegion = lines[6] || "--";
             root.vpnAddress = lines[7] || "--";
             root.pingLatency = lines[8] || "--";
+            root.vpnInterface = lines[9] || "--";
+            root.vpnDns = lines[10] || "--";
+            root.vpnEgress = (lines[11] && lines[11] !== "Unknown") ? lines[11] : "--";
         }}
         running: true
     }
@@ -1182,7 +1257,7 @@ tailscale status --json 2>/dev/null | jq -c '{state: .BackendState, auth: (.Auth
                 RowLayout { Layout.fillWidth: true; EmberButton { glyph: "−"; onPressed: root.run("wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-") } EmberButton { glyph: "󰕾"; label: "Audio settings"; Layout.fillWidth: true; onPressed: root.launch("pavucontrol") } EmberButton { glyph: "+"; onPressed: root.run("wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%+") } }
                 Rectangle { Layout.fillWidth: true; height: 1; color: root.outline }
                 Text { text: root.ethernetIcon() + "  " + root.ethernetConnection; color: root.rose; font.family: root.iconFont; font.pixelSize: 17 }
-                EmberButton { glyph: "󰈀"; label: "Wired network settings"; Layout.fillWidth: true; onPressed: root.launch("nm-connection-editor") }
+                EmberButton { glyph: "󰈀"; label: "Wired network settings"; Layout.fillWidth: true; onPressed: root.launch("nm-connection-editor 2>/dev/null || kitty -e nmtui") }
                 EmberButton { glyph: "󰂯"; label: root.bluetooth; Layout.fillWidth: true; onPressed: root.launch("blueman-manager") }
                 Rectangle { Layout.fillWidth: true; height: 1; color: root.outline }
                 Item { Layout.fillHeight: true }
@@ -1396,14 +1471,31 @@ tailscale status --json 2>/dev/null | jq -c '{state: .BackendState, auth: (.Auth
         }
     }
 
+    // Click-away catcher for the network panel, same pattern as the
+    // notification centre: a separate full-screen surface closes on an
+    // outside click, while the panel itself is promoted to the Overlay layer
+    // so its own controls stay above the catcher. Excludes the bar so tray
+    // icons stay clickable while the panel is open.
+    PanelWindow {
+        visible: root.networkOpen; screen: bar.screen
+        anchors { top: true; bottom: true; left: true; right: true }
+        exclusiveZone: 0; focusable: false; color: "transparent"
+        MouseArea { anchors { fill: parent; leftMargin: root.barWidth } onClicked: root.networkOpen = false }
+    }
+
     PanelWindow {
         visible: root.networkOpen; screen: bar.screen; anchors { top: true; left: true }
+        // Above the click catcher (Top layer).
+        WlrLayershell.layer: WlrLayer.Overlay
         margins { left: root.panelLeft } exclusiveZone: 0; focusable: false; implicitWidth: 360; implicitHeight: networkColumn.implicitHeight + 28; color: "transparent"
         Rectangle { anchors.fill: parent; radius: 0; color: "#f00e0207"; border.color: "transparent"
             ColumnLayout { id: networkColumn; anchors.fill: parent; anchors.margins: 14; spacing: 8
-                Text { text: "NETWORK"; color: root.hot; font.family: root.uiFont; font.bold: true; font.pixelSize: 12 }
+                RowLayout { Layout.fillWidth: true
+                    Text { text: "NETWORK"; color: root.hot; font.family: root.uiFont; font.bold: true; font.pixelSize: 12; Layout.fillWidth: true }
+                    // nm-connection-editor when installed; nmtui in a terminal until then.
+                    EmberButton { glyph: "󰈀"; label: "Settings"; compact: true; onPressed: root.launch("nm-connection-editor 2>/dev/null || kitty -e nmtui") }
+                }
                 Text { text: root.ethernetState === "connected" ? root.ethernetConnection : "Ethernet disconnected"; color: root.rose; font.family: root.uiFont; font.pixelSize: 16 }
-                EmberButton { glyph: "󰈀"; label: "Wired network settings"; Layout.fillWidth: true; onPressed: root.launch("nm-connection-editor") }
                 Rectangle { Layout.fillWidth: true; height: 1; color: root.outline }
                 RowLayout { Layout.fillWidth: true
                     Text { text: "ETHERNET  " + root.lanInterface; color: root.muted; font.family: root.uiFont; font.pixelSize: 11; Layout.fillWidth: true }
@@ -1417,11 +1509,33 @@ tailscale status --json 2>/dev/null | jq -c '{state: .BackendState, auth: (.Auth
                         MouseArea { id: gatewayMouse; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: root.copyToClipboard(root.gateway) }
                     }
                 }
-                EmberToggle { label: "Private Internet Access"; detail: root.vpnState + (root.vpnRegion !== "--" ? " · " + root.vpnRegion : ""); checked: root.vpnState === "Connected"; onToggled: root.run(root.vpnState === "Connected" ? "piactl disconnect" : "piactl connect") }
+                EmberToggle { label: "Private Internet Access"
+                    // Catch the failure mode where piactl says Connected but the
+                    // tunnel device never came up (the app GUI lies about this too).
+                    detail: root.vpnState === "Connected"
+                        ? ((root.vpnInterface === "--" ? "⚠ no tunnel · " : "") + root.vpnRegion + (root.vpnInterface !== "--" ? " · " + root.vpnInterface : ""))
+                        : root.vpnState
+                    checked: root.vpnState === "Connected"; onToggled: root.run(root.vpnState === "Connected" ? "piactl disconnect" : "piactl connect") }
                 RowLayout { Layout.fillWidth: true
-                    Text { text: "VPN address"; color: root.muted; font.family: root.uiFont; font.pixelSize: 11; Layout.fillWidth: true }
-                    Text { id: vpnAddressText; text: root.vpnAddress; color: vpnAddressMouse.containsMouse ? root.hot : root.rose; font.family: root.uiFont; font.pixelSize: 11; font.underline: vpnAddressMouse.containsMouse
+                    Text { text: root.vpnInterface !== "--" ? "VPN address · " + root.vpnInterface : "VPN address"; color: root.muted; font.family: root.uiFont; font.pixelSize: 11; Layout.fillWidth: true }
+                    Text { id: vpnAddressText; text: root.vpnAddress; color: (root.vpnState === "Connected" && root.vpnAddress === "--") ? root.amber : (vpnAddressMouse.containsMouse ? root.hot : root.rose); font.family: root.uiFont; font.pixelSize: 11; font.underline: vpnAddressMouse.containsMouse
                         MouseArea { id: vpnAddressMouse; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: root.copyToClipboard(root.vpnAddress) }
+                    }
+                }
+                RowLayout { Layout.fillWidth: true
+                    Text { text: "DNS via VPN"; color: root.muted; font.family: root.uiFont; font.pixelSize: 11; Layout.fillWidth: true }
+                    Text { text: root.vpnDns.indexOf("ok ") === 0 ? "OK · " + root.vpnDns.slice(3)
+                        : root.vpnDns.indexOf("fail ") === 0 ? "FAIL · " + root.vpnDns.slice(5)
+                        : root.vpnDns === "timeout" ? "FAIL · timeout"
+                        : root.vpnDns === "notunnel" ? "FAIL · no tunnel"
+                        : root.vpnDns
+                        color: root.vpnDns.indexOf("ok ") === 0 ? root.rose : (root.vpnDns === "--" ? root.muted : root.amber)
+                        font.family: root.uiFont; font.pixelSize: 11 }
+                }
+                RowLayout { Layout.fillWidth: true
+                    Text { text: "VPN egress IP"; color: root.muted; font.family: root.uiFont; font.pixelSize: 11; Layout.fillWidth: true }
+                    Text { id: vpnEgressText; text: root.vpnEgress; color: vpnEgressMouse.containsMouse ? root.hot : root.rose; font.family: root.uiFont; font.pixelSize: 11; font.underline: vpnEgressMouse.containsMouse
+                        MouseArea { id: vpnEgressMouse; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: root.copyToClipboard(root.vpnEgress) }
                     }
                 }
                 RowLayout { Layout.fillWidth: true
@@ -1466,10 +1580,14 @@ tailscale status --json 2>/dev/null | jq -c '{state: .BackendState, auth: (.Auth
     }
 
     PanelWindow {
+        id: bluetoothPanel
         visible: root.bluetoothOpen; screen: bar.screen; anchors { top: true; left: true }
-        margins { left: root.panelLeft } exclusiveZone: 0; focusable: false; implicitWidth: 286; implicitHeight: 232; color: "transparent"
+        margins { left: root.panelLeft } exclusiveZone: 0; focusable: false; implicitWidth: 286; color: "transparent"
+        // Grow with the device list; past the screen height, scroll instead.
+        implicitHeight: Math.min(bluetoothColumn.implicitHeight + 28, bluetoothPanel.screen ? bluetoothPanel.screen.height - 40 : 800)
         Rectangle { anchors.fill: parent; radius: 0; color: "#f00e0207"; border.color: "transparent"
-            ColumnLayout { anchors.fill: parent; anchors.margins: 14; spacing: 8
+            Flickable { anchors.fill: parent; anchors.margins: 14; clip: true; contentWidth: width; contentHeight: bluetoothColumn.implicitHeight; boundsBehavior: Flickable.StopAtBounds
+            ColumnLayout { id: bluetoothColumn; width: parent.width; spacing: 8
                 Text { text: "BLUETOOTH"; color: root.hot; font.family: root.uiFont; font.bold: true; font.pixelSize: 12 }
                 Text { text: root.bluetooth; color: root.rose; font.family: root.uiFont; font.pixelSize: 15 }
                 EmberToggle { label: "Bluetooth radio"; detail: root.bluetooth === "Bluetooth on" ? "Ready to connect devices" : "Turn on to connect devices"; checked: root.bluetooth === "Bluetooth on"; onToggled: root.run(root.bluetooth === "Bluetooth on" ? "bluetoothctl power off" : "rfkill unblock bluetooth && bluetoothctl power on") }
@@ -1480,11 +1598,20 @@ tailscale status --json 2>/dev/null | jq -c '{state: .BackendState, auth: (.Auth
                         label: modelData.name
                         detail: modelData.connected ? "Connected · click to disconnect" : modelData.paired ? "Paired · click to connect" : "Nearby · click to pair"
                         checked: modelData.connected
-                        onToggled: root.run(modelData.connected ? "bluetoothctl disconnect " + modelData.address : modelData.paired ? "bluetoothctl connect " + modelData.address : "bluetoothctl pair " + modelData.address + " && bluetoothctl trust " + modelData.address + " && bluetoothctl connect " + modelData.address)
+                        onToggled: modelData.connected ? root.run("bluetoothctl disconnect " + modelData.address) : modelData.paired ? root.run("bluetoothctl connect " + modelData.address) : root.bluetoothPair(modelData.address, modelData.name)
                     }
+                }
+                Rectangle { visible: root.btPairStatus.length > 0; Layout.fillWidth: true; implicitHeight: pairInfo.implicitHeight + 16; color: "transparent"; border.color: root.outline
+                    ColumnLayout { id: pairInfo; anchors { left: parent.left; right: parent.right; top: parent.top; margins: 8 } spacing: 4
+                        Text { text: root.btPairName.toUpperCase(); color: root.muted; font.family: root.uiFont; font.pixelSize: 10; font.bold: true }
+                        Text { visible: root.btPairPasskey.length > 0; text: root.btPairPasskey; color: root.hot; font.family: root.uiFont; font.pixelSize: 26; font.bold: true; font.letterSpacing: 4 }
+                        Text { text: root.btPairStatus + (bluetoothPairRunner.running ? "" : "  · click to dismiss"); color: root.rose; font.family: root.uiFont; font.pixelSize: 11; wrapMode: Text.Wrap; Layout.fillWidth: true }
+                    }
+                    MouseArea { anchors.fill: parent; enabled: !bluetoothPairRunner.running; onClicked: root.btPairStatus = "" }
                 }
                 Text { visible: root.bluetoothDevices.length === 0; text: root.bluetoothScanning ? "Looking for nearby devices…" : "No devices found"; color: root.muted; font.family: root.uiFont; font.pixelSize: 11 }
                 EmberButton { glyph: "󰑐"; label: root.bluetoothScanning ? "Scanning…" : "Scan for devices"; Layout.fillWidth: true; enabled: !root.bluetoothScanning && root.bluetooth === "Bluetooth on"; onPressed: bluetoothScanRunner.running = true }
+            }
             }
         }
     }
