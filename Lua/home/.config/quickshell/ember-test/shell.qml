@@ -11,6 +11,7 @@ import Quickshell
 import Quickshell.Io
 import Quickshell.Hyprland
 import Quickshell.Bluetooth
+import Quickshell.Networking
 import Quickshell.Services.SystemTray
 import Quickshell.Services.Notifications
 import Quickshell.Widgets
@@ -74,6 +75,22 @@ ShellRoot {
     property string vpnState: "Disconnected"
     property string vpnRegion: "--"
     property string vpnAddress: "--"
+    // PIA's tunnel device: wgpia0 = WireGuard, tunN = OpenVPN, "--" = none.
+    property string vpnInterface: "--"
+    // "ok 12ms", "fail SERVFAIL", "timeout", "notunnel" or "--" (not checked).
+    property string vpnDns: "--"
+    // External IP as seen from inside the VPN (piactl get vpnip).
+    property string vpnEgress: "--"
+    // Band and rate of the current Wi-Fi link, e.g. "5 GHz · 866 Mbit/s".
+    property string wifiLink: ""
+    readonly property var wifiDevice: Networking.devices.values.find(d => d.type === DeviceType.Wifi) ?? null
+    property bool wifiListOpen: false
+    property string wifiPasswordFor: "" // network whose password box is open
+    property var wifiFail: ({})         // network name -> failure message, shown briefly
+    readonly property var wifiNetworks: wifiDevice === null ? [] : wifiDevice.networks.values.filter(n => n.name.length > 0)
+        .sort((a, b) => (b.connected - a.connected) || (b.known - a.known) || (b.signalStrength - a.signalStrength))
+    onNetworkOpenChanged: if (!networkOpen) { wifiListOpen = false; wifiPasswordFor = ""; }
+    onWifiListOpenChanged: if (!wifiListOpen) wifiPasswordFor = ""
     property string pingLatency: "--"
     // Tailscale, filled by tailscalePoll. tsState is the daemon's BackendState
     // (Running, Stopped, NeedsLogin, Starting) or "Off" when tailscaled is down.
@@ -188,7 +205,10 @@ ShellRoot {
     function daysInMonth(date) { return new Date(date.getFullYear(), date.getMonth() + 1, 0).getDate(); }
     function firstWeekday(date) { return (new Date(date.getFullYear(), date.getMonth(), 1).getDay() + 6) % 7; }
     function volumeIcon() { return audioMuted || volumePercent === 0 ? "󰖁" : volumePercent < 34 ? "󰕿" : volumePercent < 67 ? "󰖀" : "󰕾" }
-    function wifiIcon() { return network === "Offline" ? "󰤭" : networkSignal < 30 ? "󰤟" : networkSignal < 60 ? "󰤢" : networkSignal < 80 ? "󰤥" : "󰤨" }
+    function signalIcon(signal) { return signal < 30 ? "󰤟" : signal < 60 ? "󰤢" : signal < 80 ? "󰤥" : "󰤨" }
+    function wifiIcon() { return network === "Offline" ? "󰤭" : signalIcon(networkSignal) }
+    // nm-connection-editor when installed; nmtui in a terminal until then.
+    function openNetworkSettings() { root.launch("nm-connection-editor 2>/dev/null || kitty -e nmtui"); }
     function batteryIcon() { if (batteryStatus === "Charging") return "󰂄"; let p = Number(battery.replace("%", "")); return p < 15 ? "󰁺" : p < 35 ? "󰁼" : p < 60 ? "󰁾" : p < 85 ? "󰂀" : "󰁹" }
     readonly property bool anyPanelOpen: controlOpen || audioOpen || networkOpen || bluetoothOpen || batteryOpen || (notificationsOpen && !notificationsPinned) || mediaOpen || calendarOpen || powerOpen
     function notificationTimestamp(timestamp) {
@@ -392,9 +412,11 @@ ShellRoot {
     }
     Process {
         id: networkDetailsPoll
-        command: ["sh", "-c", "lan=$(ip route show default 2>/dev/null | awk '/default/ {for(i=1;i<=NF;i++) if($i==\"dev\") {print $(i+1); exit}}'); lanip=$(ip -4 -o addr show dev \"$lan\" scope global 2>/dev/null | awk '{print $4; exit}'); gw=$(ip route show default 2>/dev/null | awk '/default/ {print $3; exit}'); vpnstate=$(piactl get connectionstate 2>/dev/null || echo Disconnected); vpnregion=$(piactl get region 2>/dev/null || echo --); vpnip=$(ip -4 -o addr show dev tun0 scope global 2>/dev/null | awk '{print $4; exit}'); latency=$(ping -n -c 1 -W 1 1.1.1.1 2>/dev/null | awk '/time=/ {match($0, /time=[0-9.]+/); value=substr($0, RSTART, RLENGTH); sub(\"time=\", \"\", value); print value \" ms\"; exit}'); printf '%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n' \"$lan\" \"$lanip\" \"$gw\" \"$vpnstate\" \"$vpnregion\" \"$vpnip\" \"$latency\"" ]
+        // Line order matters (indexes parsed below): lan, ip, gw, vpnstate,
+        // region, vpnip, latency, vpndev, dnsstate, egress ip, wifi link.
+        command: ["sh", "-c", "lan=$(ip route show default 2>/dev/null | awk '/default/ {for(i=1;i<=NF;i++) if($i==\"dev\") {print $(i+1); exit}}'); lanip=$(ip -4 -o addr show dev \"$lan\" scope global 2>/dev/null | awk '{print $4; exit}'); gw=$(ip route show default 2>/dev/null | awk '/default/ {print $3; exit}'); vpnstate=$(piactl get connectionstate 2>/dev/null || echo Disconnected); vpnregion=$(piactl get region 2>/dev/null || echo --); vpndev=$(ip -o -4 addr show scope global 2>/dev/null | awk '$2==\"wgpia0\" || $2 ~ /^tun[0-9]+$/ {print $2; exit}'); vpnip=; [ -n \"$vpndev\" ] && vpnip=$(ip -4 -o addr show dev \"$vpndev\" scope global 2>/dev/null | awk '{print $4; exit}'); latency=$(ping -n -c 1 -W 1 1.1.1.1 2>/dev/null | awk '/time=/ {match($0, /time=[0-9.]+/); value=substr($0, RSTART, RLENGTH); sub(\"time=\", \"\", value); print value \" ms\"; exit}'); dnsstate='--'; if [ \"$vpnstate\" = Connected ]; then if [ -z \"$vpnip\" ]; then dnsstate=notunnel; elif command -v dig >/dev/null; then dout=$(dig +time=2 +tries=1 github.com @10.0.0.241 2>/dev/null); dnsst=$(printf '%s\\n' \"$dout\" | awk '/status:/ {print $6; exit}' | tr -d ','); dnsms=$(printf '%s\\n' \"$dout\" | awk '/Query time:/ {print $4; exit}'); if printf '%s\\n' \"$dout\" | grep -q 'ANSWER SECTION'; then dnsstate=\"ok ${dnsms}ms\"; elif [ -n \"$dnsms\" ]; then dnsstate=\"fail ${dnsst:-error}\"; else dnsstate=timeout; fi; fi; fi; vpnext=$(piactl get vpnip 2>/dev/null || echo --); link=$(nmcli -t -f IN-USE,FREQ,RATE dev wifi list --rescan no 2>/dev/null | awk -F: '$1==\"*\" {f=$2+0; band=(f<3000 ? \"2.4 GHz\" : f<5925 ? \"5 GHz\" : \"6 GHz\"); print band \" · \" $3; exit}'); printf '%s\\n' \"$lan\" \"$lanip\" \"$gw\" \"$vpnstate\" \"$vpnregion\" \"$vpnip\" \"$latency\" \"$vpndev\" \"$dnsstate\" \"$vpnext\" \"$link\"" ]
         stdout: StdioCollector { onStreamFinished: {
-            let lines = text.trim().split("\n");
+            let lines = text.split("\n"); // untrimmed: empty fields must keep their place
             root.lanInterface = lines[0] || "--";
             root.lanAddress = lines[1] || "--";
             root.gateway = lines[2] || "--";
@@ -402,8 +424,17 @@ ShellRoot {
             root.vpnRegion = lines[4] || "--";
             root.vpnAddress = lines[5] || "--";
             root.pingLatency = lines[6] || "--";
+            root.vpnInterface = lines[7] || "--";
+            root.vpnDns = lines[8] || "--";
+            root.vpnEgress = lines[9] && lines[9] !== "Unknown" ? lines[9] : "--";
+            root.wifiLink = lines[10] || "";
         }}
         running: true
+    }
+    // Scanning stalls the link for seconds, so only do it while the list shows.
+    Binding {
+        target: root.wifiDevice; when: root.wifiDevice !== null
+        property: "scannerEnabled"; value: root.networkOpen && root.wifiListOpen
     }
     Process {
         id: tailscalePoll
@@ -700,6 +731,76 @@ tailscale status --json 2>/dev/null | jq -c '{state: .BackendState, auth: (.Auth
         }
     }
     Instantiator { model: Bluetooth.devices; delegate: BtWatcher {} }
+
+    component WifiNetworkRow: Rectangle {
+        id: wifiRow
+        required property var modelData
+        readonly property var net: modelData
+        readonly property bool open: net.security === WifiSecurityType.Open || net.security === WifiSecurityType.Owe
+        readonly property bool usesPassword: [WifiSecurityType.Sae, WifiSecurityType.Wpa2Psk, WifiSecurityType.WpaPsk].includes(net.security)
+        readonly property bool asking: root.wifiPasswordFor === net.name
+        readonly property string failText: root.wifiFail[net.name] || ""
+        readonly property bool hovered: wifiMouse.containsMouse || wifiDisconnect.hovered || wifiForget.hovered
+        width: parent ? parent.width : 0; height: asking ? 80 : 42; radius: 4
+        color: net.connected ? "#2b0c18" : hovered ? "#33091a" : root.surfaceRaised
+        border.color: failText ? root.ember : net.stateChanging ? root.amber : net.connected ? root.hot : hovered ? root.outline : "#401020"
+
+        function activate() {
+            root.btSet("wifiFail", net.name, false);
+            if (net.connected || net.stateChanging) return;
+            if (net.known || open) { root.wifiPasswordFor = ""; net.connect(); }
+            else if (usesPassword) root.wifiPasswordFor = asking ? "" : net.name;
+            else root.openNetworkSettings(); // enterprise and WEP need more than a password
+        }
+        function submit() {
+            if (wifiPassword.text.length < 8) return;
+            net.connectWithPsk(wifiPassword.text);
+            wifiPassword.text = "";
+            root.wifiPasswordFor = "";
+        }
+        function statusText() {
+            if (failText) return failText;
+            if (net.state === ConnectionState.Disconnecting) return "Disconnecting…";
+            if (net.stateChanging) return "Connecting…";
+            let signal = Math.round(net.signalStrength * 100) + "%";
+            if (net.connected) return "Connected · " + signal + (root.wifiLink ? " · " + root.wifiLink : "");
+            return signal + (net.known ? " · saved" : open ? " · open" : usesPassword ? " · password needed" : " · set up in Settings");
+        }
+
+        Connections {
+            target: wifiRow.net
+            function onConnectionFailed(reason) {
+                let wrongPassword = reason === ConnectionFailReason.NoSecrets || reason === ConnectionFailReason.WifiAuthTimeout;
+                root.btSet("wifiFail", wifiRow.net.name, wrongPassword ? "Couldn't sign in · check the password" : "Couldn't connect · try again");
+                if (wrongPassword && wifiRow.usesPassword) root.wifiPasswordFor = wifiRow.net.name;
+                wifiFailClear.restart();
+            }
+        }
+        Timer { id: wifiFailClear; interval: 6000; onTriggered: root.btSet("wifiFail", wifiRow.net.name, false) }
+        MouseArea { id: wifiMouse; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: wifiRow.activate() }
+        RowLayout { anchors { left: parent.left; right: parent.right; top: parent.top; leftMargin: 10; rightMargin: 8 } height: 42; spacing: 9
+            Text { text: root.signalIcon(wifiRow.net.signalStrength * 100); color: wifiRow.net.connected ? root.hot : root.rose; font.family: root.iconFont; font.pixelSize: 15 }
+            ColumnLayout { Layout.fillWidth: true; spacing: 1
+                Text { text: wifiRow.net.name; textFormat: Text.PlainText; color: root.rose; font.family: root.uiFont; font.pixelSize: 12; elide: Text.ElideRight; Layout.fillWidth: true }
+                Text { text: wifiRow.statusText(); color: wifiRow.failText ? root.ember : root.muted; font.family: root.uiFont; font.pixelSize: 10; elide: Text.ElideRight; Layout.fillWidth: true }
+            }
+            EmberButton { id: wifiDisconnect; visible: wifiRow.net.connected; label: "Disconnect"; compact: true; onPressed: wifiRow.net.disconnect() }
+            EmberButton { id: wifiForget; visible: wifiRow.net.known && !wifiRow.net.connected && wifiRow.hovered; label: "Forget"; compact: true; onPressed: wifiRow.net.forget() }
+        }
+        RowLayout { visible: wifiRow.asking; anchors { left: parent.left; right: parent.right; bottom: parent.bottom; leftMargin: 10; rightMargin: 8; bottomMargin: 8 } spacing: 6
+            Rectangle { Layout.fillWidth: true; height: 26; radius: 3; color: "#1b0710"; border.color: wifiPassword.activeFocus ? root.hot : root.outline
+                TextInput {
+                    id: wifiPassword
+                    anchors.fill: parent; anchors.margins: 6; clip: true
+                    echoMode: TextInput.Password; color: root.rose; font.family: root.uiFont; font.pixelSize: 11
+                    onAccepted: wifiRow.submit()
+                    onVisibleChanged: if (visible) forceActiveFocus(); else text = ""
+                }
+                Text { visible: wifiPassword.text.length === 0; anchors.verticalCenter: parent.verticalCenter; x: 6; text: "Password"; color: root.muted; font.family: root.uiFont; font.pixelSize: 11 }
+            }
+            EmberButton { label: "Join"; compact: true; active: wifiPassword.text.length >= 8; onPressed: wifiRow.submit() }
+        }
+    }
 
     component BtDeviceRow: Rectangle {
         id: row
@@ -1117,9 +1218,26 @@ tailscale status --json 2>/dev/null | jq -c '{state: .BackendState, auth: (.Auth
         Shortcut { sequence: "Escape"; onActivated: root.closePanels() }
         Rectangle { anchors.fill: parent; radius: 0; color: "#f00e0207"; border.color: "transparent"
             ColumnLayout { id: networkColumn; anchors.fill: parent; anchors.margins: 14; spacing: 8
-                Text { text: "NETWORK"; color: root.hot; font.family: root.uiFont; font.bold: true; font.pixelSize: 12 }
-                Text { text: root.network === "Offline" ? "No Wi-Fi connection" : root.network; color: root.rose; font.family: root.uiFont; font.pixelSize: 16 }
+                RowLayout { Layout.fillWidth: true
+                    Text { text: "NETWORK"; color: root.hot; font.family: root.uiFont; font.bold: true; font.pixelSize: 12; Layout.fillWidth: true }
+                    EmberButton { glyph: "󰒓"; label: "Settings"; compact: true; onPressed: root.openNetworkSettings() }
+                }
+                Text { text: root.network === "Offline" ? "No Wi-Fi connection" : root.network; textFormat: Text.PlainText; color: root.rose; font.family: root.uiFont; font.pixelSize: 16; elide: Text.ElideRight; Layout.fillWidth: true }
+                Text { visible: root.network !== "Offline" && root.wifiLink.length > 0; text: root.networkSignal + "% · " + root.wifiLink; color: root.muted; font.family: root.uiFont; font.pixelSize: 11 }
                 EmberToggle { label: "Wi-Fi radio"; detail: root.wifiEnabled ? "Wireless enabled" : "Wireless disabled"; checked: root.wifiEnabled; onToggled: root.run(root.wifiEnabled ? "nmcli radio wifi off" : "nmcli radio wifi on") }
+                EmberButton { visible: root.wifiEnabled && root.wifiDevice !== null; glyph: root.wifiListOpen ? "󰅃" : "󰅀"; label: root.wifiListOpen ? "Hide networks" : "Wi-Fi networks"; Layout.fillWidth: true; onPressed: root.wifiListOpen = !root.wifiListOpen }
+                Flickable {
+                    visible: root.wifiListOpen && root.wifiEnabled
+                    Layout.fillWidth: true; Layout.preferredHeight: Math.min(wifiColumn.implicitHeight, 280)
+                    contentWidth: width; contentHeight: wifiColumn.implicitHeight
+                    clip: true; boundsBehavior: Flickable.StopAtBounds
+                    Column {
+                        id: wifiColumn
+                        width: parent.width; spacing: 5
+                        Repeater { model: ScriptModel { values: root.wifiListOpen ? root.wifiNetworks : [] } delegate: WifiNetworkRow {} }
+                        Text { visible: root.wifiNetworks.length === 0; text: "Looking for networks…"; color: root.amber; font.family: root.uiFont; font.pixelSize: 11 }
+                    }
+                }
                 Rectangle { Layout.fillWidth: true; height: 1; color: root.outline }
                 RowLayout { Layout.fillWidth: true
                     Text { text: "LAN  " + root.lanInterface; color: root.muted; font.family: root.uiFont; font.pixelSize: 11; Layout.fillWidth: true }
@@ -1133,11 +1251,33 @@ tailscale status --json 2>/dev/null | jq -c '{state: .BackendState, auth: (.Auth
                         MouseArea { id: gatewayMouse; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: root.copyToClipboard(root.gateway) }
                     }
                 }
-                EmberToggle { label: "Private Internet Access"; detail: root.vpnState + (root.vpnRegion !== "--" ? " · " + root.vpnRegion : ""); checked: root.vpnState === "Connected"; onToggled: root.run(root.vpnState === "Connected" ? "piactl disconnect" : "piactl connect") }
+                EmberToggle { label: "Private Internet Access"
+                    // Catch the failure mode where piactl says Connected but the
+                    // tunnel device never came up (the app GUI lies about this too).
+                    detail: root.vpnState === "Connected"
+                        ? ((root.vpnInterface === "--" ? "⚠ no tunnel · " : "") + root.vpnRegion + (root.vpnInterface !== "--" ? " · " + root.vpnInterface : ""))
+                        : root.vpnState
+                    checked: root.vpnState === "Connected"; onToggled: root.run(root.vpnState === "Connected" ? "piactl disconnect" : "piactl connect") }
                 RowLayout { Layout.fillWidth: true
-                    Text { text: "VPN address"; color: root.muted; font.family: root.uiFont; font.pixelSize: 11; Layout.fillWidth: true }
-                    Text { id: vpnAddressText; text: root.vpnAddress; color: vpnAddressMouse.containsMouse ? root.hot : root.rose; font.family: root.uiFont; font.pixelSize: 11; font.underline: vpnAddressMouse.containsMouse
+                    Text { text: root.vpnInterface !== "--" ? "VPN address · " + root.vpnInterface : "VPN address"; color: root.muted; font.family: root.uiFont; font.pixelSize: 11; Layout.fillWidth: true }
+                    Text { id: vpnAddressText; text: root.vpnAddress; color: (root.vpnState === "Connected" && root.vpnAddress === "--") ? root.amber : (vpnAddressMouse.containsMouse ? root.hot : root.rose); font.family: root.uiFont; font.pixelSize: 11; font.underline: vpnAddressMouse.containsMouse
                         MouseArea { id: vpnAddressMouse; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: root.copyToClipboard(root.vpnAddress) }
+                    }
+                }
+                RowLayout { Layout.fillWidth: true
+                    Text { text: "DNS via VPN"; color: root.muted; font.family: root.uiFont; font.pixelSize: 11; Layout.fillWidth: true }
+                    Text { text: root.vpnDns.indexOf("ok ") === 0 ? "OK · " + root.vpnDns.slice(3)
+                        : root.vpnDns.indexOf("fail ") === 0 ? "FAIL · " + root.vpnDns.slice(5)
+                        : root.vpnDns === "timeout" ? "FAIL · timeout"
+                        : root.vpnDns === "notunnel" ? "FAIL · no tunnel"
+                        : root.vpnDns
+                        color: root.vpnDns.indexOf("ok ") === 0 ? root.rose : (root.vpnDns === "--" ? root.muted : root.amber)
+                        font.family: root.uiFont; font.pixelSize: 11 }
+                }
+                RowLayout { Layout.fillWidth: true
+                    Text { text: "VPN egress IP"; color: root.muted; font.family: root.uiFont; font.pixelSize: 11; Layout.fillWidth: true }
+                    Text { id: vpnEgressText; text: root.vpnEgress; color: vpnEgressMouse.containsMouse ? root.hot : root.rose; font.family: root.uiFont; font.pixelSize: 11; font.underline: vpnEgressMouse.containsMouse
+                        MouseArea { id: vpnEgressMouse; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: root.copyToClipboard(root.vpnEgress) }
                     }
                 }
                 RowLayout { Layout.fillWidth: true

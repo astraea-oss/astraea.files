@@ -66,6 +66,13 @@ Live files were not modified. Hyprpaper uses the bundled static wallpaper.
 Image and font assets retain their third-party rights; see
 [ASSETS.md](../ASSETS.md).
 
+## Network panel
+
+The Wi-Fi list uses Quickshell's NetworkManager module (Quickshell 0.3 or later)
+and scans only while it is open, because a scan stalls the link for seconds.
+Networks that need more than a password open in `nm-connection-editor`, or
+`nmtui` if that isn't installed. The "DNS via VPN" check needs `dig`.
+
 ## Tailscale
 
 The network panel's Tailscale section needs `tailscale` and `jq`. Run
