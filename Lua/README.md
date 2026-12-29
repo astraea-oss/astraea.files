@@ -38,8 +38,7 @@ and discovered workspaces are used by default. Optional output names in
 Quickshell fall back to the first available display. The column-width helper
 uses relative widths unless you set its optional pixel calibration.
 
-Set Quickshell's `EDIT-ME-BATTERY` and `EDIT-ME-WIFI` placeholders for your battery
-and wireless interface. The greeter's fallback account is also `EDIT-ME` when
+Set Quickshell's `EDIT-ME-BATTERY` placeholder for your battery. The greeter's fallback account is also `EDIT-ME` when
 there is no previously selected user. The lock prompt uses generic positioning,
 and Fastfetch detects the GPU rather than displaying a fixed model name.
 
@@ -71,3 +70,24 @@ Image and font assets retain their third-party rights; see
 The network panel's Tailscale section needs `tailscale` and `jq`. Run
 `sudo tailscale set --operator=$USER --accept-dns=false` once so the panel can
 control it without a password; MagicDNS stays off because it clashes with PIA's DNS.
+
+## Power settings
+
+The battery panel keeps separate settings for plugged in and on battery: the
+power-profiles-daemon profile and Wi-Fi power saving. It applies the right set
+when the charger is connected or removed. The defaults are Balanced with Wi-Fi
+saving off when plugged in, and Saver with Wi-Fi saving on when on battery.
+
+NetworkManager can only change Wi-Fi power saving by reconnecting, so the panel
+uses a small root helper that accepts only `on` or `off`. Edit the user name in
+the sudoers file, then install both:
+
+```sh
+sudo install -o root -g root -m 755 Lua/system/power/wifi-power-save /usr/local/bin/wifi-power-save
+sudo visudo -cf Lua/system/power/wifi-power-save.sudoers &&
+  sudo install -o root -g root -m 440 Lua/system/power/wifi-power-save.sudoers /etc/sudoers.d/wifi-power-save
+```
+
+If the connection profile has its own power-save value, clear it so reconnecting
+doesn't bring it back: `nmcli connection modify NAME 802-11-wireless.powersave 0`.
+Without the helper, profiles still switch and the panel says Wi-Fi saving needs it.

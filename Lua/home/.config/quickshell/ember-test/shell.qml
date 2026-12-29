@@ -13,6 +13,7 @@ import Quickshell.Hyprland
 import Quickshell.Bluetooth
 import Quickshell.Services.SystemTray
 import Quickshell.Services.Notifications
+import Quickshell.Services.UPower
 import Quickshell.Widgets
 
 ShellRoot {
@@ -64,8 +65,51 @@ ShellRoot {
     property string inputVolume: "--"
     property bool inputMuted: false
     property bool wifiEnabled: false
-    property bool wifiPowerSaveEnabled: false
-    property string powerProfile: "balanced"
+    property string wifiPowerSave: "" // the radio's real state: "on", "off", or "" if unknown
+    property bool wifiPowerSaveFailed: false // the helper is missing, not allowed or has no effect
+    property int wifiPowerSaveTries: 0
+    readonly property bool onBattery: UPower.onBattery
+    readonly property bool wantedWifiPowerSave: onBattery ? powerState.batteryWifiSaving : powerState.acWifiSaving
+    // Plugged-in and battery settings; the one in use is applied when the
+    // charger is connected or removed, when it is edited, and at startup.
+    Settings {
+        id: powerState
+        fileName: Quickshell.shellPath("power-profiles.ini")
+        category: "power"
+        property string acProfile: "balanced"
+        property string batteryProfile: "power-saver"
+        property bool acWifiSaving: false
+        property bool batteryWifiSaving: true
+    }
+    onOnBatteryChanged: powerApply.restart()
+    function profileFromName(name) {
+        if (name === "power-saver") return PowerProfile.PowerSaver;
+        if (name === "performance" && PowerProfiles.hasPerformanceProfile) return PowerProfile.Performance;
+        return PowerProfile.Balanced;
+    }
+    function profileLabel(profile) { return profile === PowerProfile.PowerSaver ? "Saver" : profile === PowerProfile.Performance ? "Performance" : "Balanced"; }
+    function applyPowerSettings() {
+        let profile = profileFromName(onBattery ? powerState.batteryProfile : powerState.acProfile);
+        if (PowerProfiles.profile !== profile) PowerProfiles.profile = profile;
+        wifiPowerSaveFailed = false;
+        wifiPowerSaveTries = 0;
+        syncWifiPowerSave();
+    }
+    // Also called by the status poll: reconnecting resets the radio. Going
+    // through NetworkManager instead would drop the connection every time.
+    function syncWifiPowerSave() {
+        if (wifiPowerSave === "" || wifiPowerSaveFailed || wifiPowerSaveRunner.running || powerApply.running) return;
+        if ((wifiPowerSave === "on") === wantedWifiPowerSave) { wifiPowerSaveTries = 0; return; }
+        if (++wifiPowerSaveTries > 3) { wifiPowerSaveFailed = true; return; }
+        wifiPowerSaveRunner.exec(["sudo", "-n", "/usr/local/bin/wifi-power-save", wantedWifiPowerSave ? "on" : "off"]);
+    }
+    Process {
+        id: wifiPowerSaveRunner
+        onExited: code => { if (code === 0) quickStatePoll.running = true; else root.wifiPowerSaveFailed = true; }
+    }
+    // UPower reports "plugged in" until its first reply, so wait before acting;
+    // this also absorbs a charger that flickers while being plugged in.
+    Timer { id: powerApply; interval: 2000; running: true; onTriggered: root.applyPowerSettings() }
     property var audioOutputs: []
     property var audioInputs: []
     property string lanInterface: "--"
@@ -344,13 +388,13 @@ ShellRoot {
     }
     Process {
         id: quickStatePoll
-        command: ["sh", "-c", "printf '%s\\n%s\\n%s\\n%s' \"$(wpctl get-volume @DEFAULT_AUDIO_SINK@ | grep -q '\\[MUTED\\]' && echo yes || echo no)\" \"$(nmcli -t -f WIFI general status 2>/dev/null)\" \"$(powerprofilesctl get 2>/dev/null)\" \"$(iw dev EDIT-ME-WIFI get power_save 2>/dev/null | awk '/Power save:/ {print tolower($3); exit}')\"" ]
+        command: ["sh", "-c", "printf '%s\\n%s\\n%s' \"$(wpctl get-volume @DEFAULT_AUDIO_SINK@ | grep -q '\\[MUTED\\]' && echo yes || echo no)\" \"$(nmcli -t -f WIFI general status 2>/dev/null)\" \"$(for d in /sys/class/net/*/phy80211; do iw dev \"$(basename \"${d%/phy80211}\")\" get power_save 2>/dev/null; done | awk '/Power save:/ {print tolower($3); exit}')\"" ]
         stdout: StdioCollector { onStreamFinished: {
             let lines = text.trim().split("\n");
             root.audioMuted = lines[0] === "yes";
             root.wifiEnabled = lines[1] === "enabled";
-            root.powerProfile = lines[2] || "balanced";
-            root.wifiPowerSaveEnabled = lines[3] === "on";
+            root.wifiPowerSave = lines[2] || "";
+            root.syncWifiPowerSave();
         }}
         running: true
     }
@@ -645,6 +689,30 @@ tailscale status --json 2>/dev/null | jq -c '{state: .BackendState, auth: (.Auth
             }
         }
         MouseArea { anchors.fill: parent; hoverEnabled: true; onClicked: toggle.toggled(!toggle.checked) }
+    }
+
+    // What to use on one power source.
+    component PowerSource: ColumnLayout {
+        id: source
+        property string title: ""
+        property bool current: false
+        property string profile: ""
+        property bool wifiSaving: false
+        signal profileChosen(string name)
+        signal wifiSavingChosen(bool value)
+        Layout.fillWidth: true; spacing: 5
+        RowLayout { Layout.fillWidth: true; Layout.topMargin: 4
+            Text { text: source.title; color: source.current ? root.hot : root.muted; font.family: root.uiFont; font.bold: true; font.pixelSize: 10; Layout.fillWidth: true }
+            Text { visible: source.current; text: "in use"; color: root.amber; font.family: root.uiFont; font.pixelSize: 10 }
+        }
+        RowLayout { Layout.fillWidth: true; spacing: 5
+            EmberButton { label: "Saver"; active: source.profile === "power-saver"; Layout.fillWidth: true; onPressed: source.profileChosen("power-saver") }
+            EmberButton { label: "Balanced"; active: source.profile === "balanced"; Layout.fillWidth: true; onPressed: source.profileChosen("balanced") }
+            EmberButton { visible: PowerProfiles.hasPerformanceProfile; label: "Performance"; active: source.profile === "performance"; Layout.fillWidth: true; onPressed: source.profileChosen("performance") }
+        }
+        EmberToggle { label: "Wi-Fi power saving"; detail: source.wifiSaving ? "Saves battery, adds delay" : "Fastest response"; checked: source.wifiSaving
+            onToggled: value => source.wifiSavingChosen(value)
+        }
     }
 
     component EmberChoice: Rectangle {
@@ -1310,10 +1378,10 @@ tailscale status --json 2>/dev/null | jq -c '{state: .BackendState, auth: (.Auth
     PanelWindow {
         id: batteryPanel
         visible: root.batteryOpen; screen: root.panelScreen; anchors { top: true; right: true }
-        margins { top: 0 } exclusiveZone: 0; focusable: true; implicitWidth: 286; implicitHeight: 206; color: "transparent"
+        margins { top: 0 } exclusiveZone: 0; focusable: true; implicitWidth: 286; implicitHeight: batteryColumn.implicitHeight + 28; color: "transparent"
         Shortcut { sequence: "Escape"; onActivated: root.closePanels() }
         Rectangle { anchors.fill: parent; radius: 0; color: "#f00e0207"; border.color: "transparent"
-            ColumnLayout { anchors.fill: parent; anchors.margins: 14; spacing: 8
+            ColumnLayout { id: batteryColumn; anchors.fill: parent; anchors.margins: 14; spacing: 8
                 Text { text: "BATTERY"; color: root.hot; font.family: root.uiFont; font.bold: true; font.pixelSize: 12 }
                 Text { text: root.battery + "  ·  " + root.batteryStatus; color: root.amber; font.family: root.uiFont; font.pixelSize: 16 }
                 RowLayout { Layout.fillWidth: true; spacing: 7
@@ -1321,23 +1389,16 @@ tailscale status --json 2>/dev/null | jq -c '{state: .BackendState, auth: (.Auth
                     Text { visible: root.batteryStatus === "Discharging"; text: "until 3%"; color: root.muted; font.family: root.uiFont; font.pixelSize: 11 }
                     Item { Layout.fillWidth: true }
                 }
-                Text { text: "System profile: " + root.powerProfile; color: root.muted; font.family: root.uiFont; font.pixelSize: 11 }
-                EmberToggle {
-                    label: "Wi-Fi power saving"
-                    detail: root.wifiPowerSaveEnabled ? "Enabled for SKYCCKD1" : "Disabled for SKYCCKD1"
-                    checked: root.wifiPowerSaveEnabled
-                    onToggled: function(value) {
-                        root.wifiPowerSaveEnabled = value;
-                        root.run(value
-                            ? "nmcli connection modify SKYCCKD1 802-11-wireless.powersave 3 && nmcli connection down SKYCCKD1 && nmcli connection up SKYCCKD1"
-                            : "nmcli connection modify SKYCCKD1 802-11-wireless.powersave 2 && nmcli connection down SKYCCKD1 && nmcli connection up SKYCCKD1");
-                    }
+                PowerSource { title: "PLUGGED IN"; current: !root.onBattery; profile: powerState.acProfile; wifiSaving: powerState.acWifiSaving
+                    onProfileChosen: name => { powerState.acProfile = name; root.applyPowerSettings(); }
+                    onWifiSavingChosen: value => { powerState.acWifiSaving = value; root.applyPowerSettings(); }
                 }
-                RowLayout { Layout.fillWidth: true; spacing: 4
-                    EmberButton { label: "Saver"; active: root.powerProfile === "power-saver"; Layout.fillWidth: true; onPressed: if (root.powerProfile !== "power-saver") root.run("powerprofilesctl set power-saver") }
-                    EmberButton { label: "Balanced"; active: root.powerProfile === "balanced"; Layout.fillWidth: true; onPressed: if (root.powerProfile !== "balanced") root.run("powerprofilesctl set balanced") }
-                    EmberButton { label: "Performance"; active: root.powerProfile === "performance"; Layout.fillWidth: true; onPressed: if (root.powerProfile !== "performance") root.run("powerprofilesctl set performance") }
+                PowerSource { title: "ON BATTERY"; current: root.onBattery; profile: powerState.batteryProfile; wifiSaving: powerState.batteryWifiSaving
+                    onProfileChosen: name => { powerState.batteryProfile = name; root.applyPowerSettings(); }
+                    onWifiSavingChosen: value => { powerState.batteryWifiSaving = value; root.applyPowerSettings(); }
                 }
+                Text { text: "Now: " + root.profileLabel(PowerProfiles.profile) + (root.wifiPowerSave ? " · Wi-Fi saving " + root.wifiPowerSave : ""); color: root.muted; font.family: root.uiFont; font.pixelSize: 11 }
+                Text { visible: root.wifiPowerSaveFailed; text: "Wi-Fi saving needs the wifi-power-save helper (see README)"; color: root.amber; font.family: root.uiFont; font.pixelSize: 10; wrapMode: Text.Wrap; Layout.fillWidth: true }
             }
         }
     }

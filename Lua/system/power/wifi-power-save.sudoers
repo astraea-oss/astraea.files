@@ -1,0 +1,2 @@
+# EDIT ME: replace "lua" with your user name.
+lua ALL=(root) NOPASSWD: /usr/local/bin/wifi-power-save on, /usr/local/bin/wifi-power-save off

@@ -1,0 +1,16 @@
+#!/bin/sh
+# Turns Wi-Fi power saving on or off without reconnecting. Needs root; the
+# Quickshell battery panel runs it through the wifi-power-save sudoers rule.
+set -eu
+PATH=/usr/bin:/bin
+
+case "${1:-}" in
+    on | off) ;;
+    *) echo "usage: wifi-power-save on|off" >&2; exit 2 ;;
+esac
+
+for phy in /sys/class/net/*/phy80211; do
+    [ -e "$phy" ] || continue
+    interface=${phy%/phy80211}
+    iw dev "${interface##*/}" set power_save "$1"
+done
