@@ -91,3 +91,4 @@ sudo visudo -cf Lua/system/power/wifi-power-save.sudoers &&
 If the connection profile has its own power-save value, clear it so reconnecting
 doesn't bring it back: `nmcli connection modify NAME 802-11-wireless.powersave 0`.
 Without the helper, profiles still switch and the panel says Wi-Fi saving needs it.
+Restart Quickshell after installing this: it cannot hot-reload a new component.
