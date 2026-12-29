@@ -72,6 +72,7 @@ The Wi-Fi list uses Quickshell's NetworkManager module (Quickshell 0.3 or later)
 and scans only while it is open, because a scan stalls the link for seconds.
 Networks that need more than a password open in `nm-connection-editor`, or
 `nmtui` if that isn't installed. The "DNS via VPN" check needs `dig`.
+Restart Quickshell after installing this: it cannot hot-reload a new component.
 
 ## Tailscale
 
