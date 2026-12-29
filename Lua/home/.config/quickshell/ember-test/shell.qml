@@ -328,7 +328,9 @@ ShellRoot {
 
     Process {
         id: statusPoll
-        command: ["sh", "-c", "printf '%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n%s' \"$(wpctl get-volume @DEFAULT_AUDIO_SINK@ | awk '{printf \"%d%%\", $2 * 100}')\" \"$(upower -i /org/freedesktop/UPower/devices/battery_EDIT-ME-BATTERY 2>/dev/null | awk '/percentage/ {print $2; exit}')\" \"$(cat /sys/class/power_supply/EDIT-ME-BATTERY/status 2>/dev/null)\" \"$(nmcli -t -f ACTIVE,SSID,SIGNAL dev wifi 2>/dev/null | awk -F: '$1==\"yes\" {print $2 \"|\" $3; exit}')\" \"\" \"$(playerctl metadata --format '{{artist}} — {{title}}' 2>/dev/null | head -1)\" \"$(hyprctl activewindow -j 2>/dev/null | sed -n 's/.*\\\"title\\\": \\\"\\([^\\\"]*\\\)\\\".*/\\1/p')\"" ]
+        // --rescan no: this runs every 3 s, and nmcli otherwise starts a scan
+        // whenever its list is over 30 s old. A scan stalls the link for seconds.
+        command: ["sh", "-c", "printf '%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n%s' \"$(wpctl get-volume @DEFAULT_AUDIO_SINK@ | awk '{printf \"%d%%\", $2 * 100}')\" \"$(upower -i /org/freedesktop/UPower/devices/battery_EDIT-ME-BATTERY 2>/dev/null | awk '/percentage/ {print $2; exit}')\" \"$(cat /sys/class/power_supply/EDIT-ME-BATTERY/status 2>/dev/null)\" \"$(nmcli -t -f ACTIVE,SSID,SIGNAL dev wifi list --rescan no 2>/dev/null | awk -F: '$1==\"yes\" {print $2 \"|\" $3; exit}')\" \"\" \"$(playerctl metadata --format '{{artist}} — {{title}}' 2>/dev/null | head -1)\" \"$(hyprctl activewindow -j 2>/dev/null | sed -n 's/.*\\\"title\\\": \\\"\\([^\\\"]*\\\)\\\".*/\\1/p')\"" ]
         stdout: StdioCollector { id: statusOutput; onStreamFinished: {
             let lines = text.trim().split("\n");
             root.volume = lines[0] || "--";
