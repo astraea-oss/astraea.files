@@ -49,6 +49,8 @@ ShellRoot {
     property bool mediaOpen: false
     property bool calendarOpen: false
     property bool trayOverflowOpen: false
+    // Right-click menu of the Night Light button (pause lengths).
+    property bool nightLightMenuOpen: false
     // While on, a plain click on any tray icon moves it in or out of the popout.
     property bool trayEditing: false
     onTrayOverflowOpenChanged: if (!trayOverflowOpen) trayEditing = false
@@ -258,6 +260,136 @@ ShellRoot {
     function sameNotificationSource(a, b) {
         return a.appName === b.appName && root.notificationSourceName(a) === root.notificationSourceName(b);
     }
+    function isPhoneNotification(n) {
+        if (!n || !n.hints) return false;
+        const key = edgeNotificationBridge.copyKey(n);
+        return !!n.hints["x-edge-kvm-phone"] || !!(key && typeof key.instance === "string" && key.instance.startsWith("phone/"));
+    }
+    // App name without the " (Phone model)" suffix that phone copies carry.
+    function notificationBaseAppName(n) {
+        const raw = (n && n.appName) || "Notification";
+        return root.isPhoneNotification(n) ? raw.replace(/\s*\([^()]*\)\s*$/, "") || raw : raw;
+    }
+    // Where a copy came from, for labels: the machine name, or "Phone".
+    function notificationSourceLabel(n) {
+        return root.isPhoneNotification(n) ? "Phone" : root.notificationSourceName(n);
+    }
+    function notificationTime(n) {
+        return root.notificationTimes[n.id] || Number(n.hints["x-edge-kvm-posted-ms"]) || 0;
+    }
+    // Same app seen from any source: "discord" on a desktop and
+    // "Discord (Phone model)" from the phone share one key.
+    function notificationAppKey(n) {
+        return root.notificationBaseAppName(n).toLowerCase().replace(/[^a-z0-9]/g, "") || "notification";
+    }
+    // Lowercase text with markup, punctuation and bidi marks reduced to
+    // single spaces, so differently formatted copies compare equal.
+    function notificationPlainText(s) {
+        return (s || "").replace(/<[^>]*>/g, " ").replace(/&[a-z#0-9]+;/gi, " ").toLowerCase()
+            .replace(/[\s!-\/:-@\[-`{-~\u00a0-\u00bf\u2000-\u206f\u3000-\u303f]+/g, " ").trim();
+    }
+    readonly property int notificationDuplicateWindowMs: 180000
+    // More entries than this from one app collapse into a group row.
+    readonly property int notificationGroupThreshold: 20
+    // a and b are {title, body, all} from notificationPlainText. True when they
+    // look like one message posted by several sources (phone, laptop, desktop),
+    // even though each client formats sender and channel differently.
+    function notificationTextsMatch(a, b) {
+        if (a.title === b.title && a.body === b.body) return a.all.length > 0;
+        if (!a.body || !b.body) return false;
+        const shortest = Math.min(a.body.length, b.body.length);
+        if (shortest >= 12) return a.body === b.body || a.all.indexOf(b.body) >= 0 || b.all.indexOf(a.body) >= 0;
+        // Short bodies ("lol") need the sender to line up as well.
+        return a.body === b.body && a.title.length > 0 && b.title.length > 0
+            && (a.all.indexOf(b.title) >= 0 || b.all.indexOf(a.title) >= 0);
+    }
+    function notificationFingerprint(n) {
+        const title = root.notificationPlainText(n.summary);
+        const body = root.notificationPlainText(n.body);
+        return { title: title, body: body, all: title + " " + body };
+    }
+    // A popup-worthy arrival that repeats one already in the centre.
+    function isRecentDuplicate(notification) {
+        const key = root.notificationAppKey(notification);
+        const print = root.notificationFingerprint(notification);
+        const time = root.notificationTime(notification) || Date.now();
+        for (const o of root.visibleNotificationHistory) {
+            if (o.id === notification.id || root.notificationAppKey(o) !== key) continue;
+            if (Math.abs(root.notificationTime(o) - time) > root.notificationDuplicateWindowMs) continue;
+            if (root.notificationTextsMatch(print, root.notificationFingerprint(o))) return true;
+        }
+        return false;
+    }
+    // History folded for display. Copies of one message merge into the
+    // earliest ("entries", keyed by id); apps with many entries become
+    // "groups", keyed by app key. "order" lists both newest first.
+    readonly property var notificationClusters: {
+        const byApp = {};
+        for (const n of root.visibleNotificationHistory) {
+            const key = root.notificationAppKey(n);
+            (byApp[key] = byApp[key] || []).push({ n: n, time: root.notificationTime(n), print: root.notificationFingerprint(n) });
+        }
+        const entries = {}, groups = {}, order = [];
+        for (const key in byApp) {
+            const items = byApp[key].sort((a, b) => a.time - b.time);
+            const primaries = [];
+            for (const item of items) {
+                let home = null;
+                for (let i = primaries.length - 1; i >= 0; i--) {
+                    const p = primaries[i];
+                    if (item.time - p.time > root.notificationDuplicateWindowMs) break;
+                    if (root.notificationTextsMatch(p.print, item.print)) { home = p; break; }
+                }
+                if (home) home.copies.push(item.n);
+                else primaries.push({ n: item.n, time: item.time, print: item.print, copies: [item.n] });
+            }
+            const grouped = primaries.length > root.notificationGroupThreshold;
+            const members = [];
+            for (const p of primaries) {
+                const sources = [];
+                for (const c of p.copies) {
+                    const label = root.notificationSourceLabel(c);
+                    if (label && sources.indexOf(label) < 0) sources.push(label);
+                }
+                entries[p.n.id] = { n: p.n, copies: p.copies, sources: sources, time: p.time, group: grouped ? key : "" };
+                if (grouped) members.push(p.n.id);
+                else order.push({ time: p.time, entry: p.n.id });
+            }
+            if (grouped) {
+                const newest = primaries[primaries.length - 1];
+                let sources = [], copies = [];
+                for (const id of members) {
+                    copies = copies.concat(entries[id].copies);
+                    for (const s of entries[id].sources) if (sources.indexOf(s) < 0) sources.push(s);
+                }
+                groups[key] = { key: key, newest: newest.n, members: members.reverse(), copies: copies, sources: sources };
+                order.push({ time: newest.time, group: key });
+            }
+        }
+        order.sort((a, b) => b.time - a.time);
+        return { entries: entries, groups: groups, order: order };
+    }
+    // Groups the user opened, keyed by app key.
+    property var expandedNotificationGroups: ({})
+    function toggleNotificationGroup(key) {
+        let next = Object.assign({}, root.expandedNotificationGroups);
+        if (next[key]) delete next[key]; else next[key] = true;
+        root.expandedNotificationGroups = next;
+    }
+    // Rows for the centre's ListView. Every field derives from "key", so
+    // ScriptModel can match rows by key and keep delegates (and scroll) stable.
+    readonly property var notificationRows: {
+        const rows = [];
+        for (const o of root.notificationClusters.order) {
+            if (o.entry !== undefined) { rows.push({ key: "n:" + o.entry, kind: "entry", id: o.entry, nested: false }); continue; }
+            rows.push({ key: "g:" + o.group, kind: "group", group: o.group });
+            if (!root.expandedNotificationGroups[o.group]) continue;
+            for (const id of root.notificationClusters.groups[o.group].members)
+                rows.push({ key: "gn:" + id, kind: "entry", id: id, nested: true });
+        }
+        return rows;
+    }
+    readonly property int notificationCount: Object.keys(notificationClusters.entries).length
     // Body markup per the notification spec, plus clickable bare URLs.
     function notificationBodyMarkup(body) {
         let text = (body || "").replace(/\r?\n/g, "<br>");
@@ -316,21 +448,42 @@ ShellRoot {
     function showNotificationPopup(notification) {
         removeNotificationPopup(notification.id);
         if (root.notificationsOpen || root.dnd) return;
+        // One popup per app: a burst replaces the app's current popup and
+        // counts up instead of flooding the stack.
+        const appKey = root.notificationAppKey(notification);
+        let burst = 1;
+        for (let i = notificationPopups.count - 1; i >= 0; i--) {
+            const p = notificationPopups.get(i);
+            if (p.appKey !== appKey) continue;
+            burst += p.burst;
+            notificationPopups.remove(i);
+        }
         // Copy display text so expiring a popup never dismisses its history entry.
         while (notificationPopups.count >= 4) notificationPopups.remove(0);
         notificationPopups.append({
             notificationId: notification.id,
-            appLabel: notification.appName || "Notification",
+            appKey: appKey,
+            burst: burst,
+            appLabel: (notification.appName || "Notification") + (burst > 1 ? "  ·  " + burst + " new" : ""),
             headline: notification.summary || "",
             message: (notification.body || "").replace(/<br\s*\/?\s*>/gi, "\n")
                 .replace(/<[^>]*>/g, "").replace(/&lt;/g, "<").replace(/&gt;/g, ">")
                 .replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, "&")
         });
     }
-    function closePanels() { controlOpen = false; audioOpen = false; networkOpen = false; bluetoothOpen = false; notificationsOpen = notificationsPinned; mediaOpen = false; calendarOpen = false; trayOverflowOpen = false }
+    function closePanels() { controlOpen = false; audioOpen = false; networkOpen = false; bluetoothOpen = false; notificationsOpen = notificationsPinned; mediaOpen = false; calendarOpen = false; trayOverflowOpen = false; nightLightMenuOpen = false }
+    // Anything an outside click should close. A pinned notification centre
+    // stays; closePanels() leaves it open too.
+    readonly property bool dismissableOpen: controlOpen || audioOpen || networkOpen || bluetoothOpen || mediaOpen
+        || calendarOpen || trayOverflowOpen || nightLightMenuOpen || (notificationsOpen && !notificationsPinned)
+    function dismissAll() {
+        closePanels();
+        launcherOpen = false;
+        launcherQuery = "";
+    }
     function toggle(panelName) {
         let next = !root[panelName];
-        closePanels();
+        dismissAll();
         root[panelName] = next;
     }
     function launchApp(app) {
@@ -646,6 +799,7 @@ tailscale status --json 2>/dev/null | jq -c '{state: .BackendState, auth: (.Auth
             notificationState.times = JSON.stringify(times);
         }
         function toggleLauncher(): void {
+            root.closePanels();
             root.launcherOpen = !root.launcherOpen;
             root.launcherQuery = "";
             root.launcherIndex = 0;
@@ -686,6 +840,9 @@ tailscale status --json 2>/dev/null | jq -c '{state: .BackendState, auth: (.Auth
             else root.retainNotification(notification, Number(notification.hints["x-edge-kvm-posted-ms"]) || Date.now());
             // DND only suppresses presentation, including critical urgency for now.
             if (root.dnd || notification.hints["x-edge-kvm-replay"]) return;
+            // The same message already arrived from another source (phone,
+            // another machine): it merges into that entry silently.
+            if (!notification.transient && root.isRecentDuplicate(notification)) return;
             root.showNotificationPopup(notification);
             if (root.notificationSoundEnabled && !notification.hints["suppress-sound"] && !notificationChime.running)
                 notificationChime.running = true;
@@ -798,6 +955,8 @@ tailscale status --json 2>/dev/null | jq -c '{state: .BackendState, auth: (.Auth
         color: root.ink
         Rectangle {
             anchors.fill: parent; radius: 0; color: root.ink
+            // Empty parts of the bar count as an outside click.
+            MouseArea { anchors.fill: parent; acceptedButtons: Qt.AllButtons; onClicked: root.dismissAll() }
             Rectangle { anchors.right: parent.right; width: 1; height: parent.height; color: root.outline }
             Column {
                 anchors { top: parent.top; horizontalCenter: parent.horizontalCenter; topMargin: 8 }
@@ -809,7 +968,7 @@ tailscale status --json 2>/dev/null | jq -c '{state: .BackendState, auth: (.Auth
                         color: root.activeWorkspace === modelData ? "#7a0c23" : (workspaceMouse.containsMouse ? root.surfaceRaised : "transparent")
                         Text { anchors.centerIn: parent; text: modelData; color: root.rose; font.family: root.uiFont; font.pixelSize: 11 }
                         Rectangle { visible: root.activeWorkspace === modelData; anchors { top: parent.top; bottom: parent.bottom; right: parent.right } width: 2; color: root.hot }
-                        MouseArea { id: workspaceMouse; anchors.fill: parent; hoverEnabled: true; onClicked: root.run("hyprctl dispatch 'hl.dsp.focus({ workspace = " + modelData + " })'") }
+                        MouseArea { id: workspaceMouse; anchors.fill: parent; hoverEnabled: true; onClicked: { root.dismissAll(); root.run("hyprctl dispatch 'hl.dsp.focus({ workspace = " + modelData + " })'"); } }
                     }
                 }
             }
@@ -826,7 +985,10 @@ tailscale status --json 2>/dev/null | jq -c '{state: .BackendState, auth: (.Auth
                 anchors { bottom: parent.bottom; horizontalCenter: parent.horizontalCenter; bottomMargin: 6 }
                 spacing: 1
                 Repeater { model: root.trayShown
-                    delegate: EmberTrayIcon { required property int index; item: root.trayShown[index]; width: root.barWidth; shell: root; menuWindow: bar }
+                    delegate: EmberTrayIcon { required property int index; item: root.trayShown[index]; width: root.barWidth; shell: root; menuWindow: bar
+                        // Middle-click and edit mode move icons, so keep the popout open.
+                        onPressed: mouse => { if (!root.trayEditing && mouse.button !== Qt.MiddleButton) root.dismissAll(); }
+                    }
                 }
                 EmberButton {
                     id: nightLight
@@ -842,12 +1004,20 @@ tailscale status --json 2>/dev/null | jq -c '{state: .BackendState, auth: (.Auth
                     glyphColor: stateText === "scheduled" ? root.amber : root.muted
 
                     property string stateText: ""
+                    // While paused: when the filter comes back, in ms since the epoch.
+                    property real resumeAtMs: 0
                     property bool actionFailed: false
                     property bool showHint: false
+                    readonly property string resumeText: {
+                        if (!resumeAtMs) return "";
+                        const at = new Date(resumeAtMs);
+                        const day = at.toDateString() === root.now.toDateString() ? "" : " tomorrow";
+                        return Qt.formatDateTime(at, "HH:mm") + day;
+                    }
                     readonly property string hint: {
                         if (actionFailed) return "Could not change Night Light";
-                        if (stateText === "paused") return "Night Light paused · Click to resume";
-                        if (stateText === "scheduled") return "Pause Night Light for 1 hour";
+                        if (stateText === "paused") return "Paused Until " + Qt.formatDateTime(new Date(resumeAtMs), "HH:mm");
+                        if (stateText === "scheduled") return "Pause for 1 Hour";
                         return "Night Light unavailable";
                     }
 
@@ -864,22 +1034,46 @@ tailscale status --json 2>/dev/null | jq -c '{state: .BackendState, auth: (.Auth
                     }
 
                     function togglePause() {
-                        if (nightLightCommand.running || stateText === "" || stateText === "unavailable") return;
-                        actionFailed = false;
-                        runAction("toggle");
+                        root.dismissAll();
+                        change(["toggle"]);
                     }
 
-                    function runAction(action) {
+                    // From the right-click menu: pause for this many hours, or
+                    // resume with 0.
+                    function pauseFor(hours) {
+                        root.nightLightMenuOpen = false;
+                        change(hours > 0 ? ["pause", String(hours * 3600)] : ["resume"]);
+                    }
+
+                    function change(args) {
+                        if (nightLightCommand.running || stateText === "" || stateText === "unavailable") return;
+                        actionFailed = false;
+                        runAction(...args);
+                    }
+
+                    function runAction(...args) {
                         if (!nightLightCommand.running)
-                            nightLightCommand.exec(["sh", Quickshell.shellPath("hyprsunset-pause.sh"), action]);
+                            nightLightCommand.exec(["sh", Quickshell.shellPath("hyprsunset-pause.sh"), ...args]);
+                    }
+
+                    MouseArea {
+                        anchors.fill: parent
+                        acceptedButtons: Qt.RightButton
+                        onClicked: {
+                            nightLight.showHint = false;
+                            root.toggle("nightLightMenuOpen");
+                        }
                     }
 
                     Process {
                         id: nightLightCommand
                         stdout: StdioCollector {
                             onStreamFinished: {
-                                const status = text.trim();
-                                if (status !== "") nightLight.stateText = status;
+                                // "<state>", or "paused <resume time in Unix seconds>".
+                                const parts = text.trim().split(/\s+/);
+                                if (parts[0] === "") return;
+                                nightLight.stateText = parts[0];
+                                nightLight.resumeAtMs = parts[0] === "paused" ? Number(parts[1]) * 1000 || 0 : 0;
                             }
                         }
                         onExited: (exitCode, exitStatus) => {
@@ -896,7 +1090,56 @@ tailscale status --json 2>/dev/null | jq -c '{state: .BackendState, auth: (.Auth
                     Timer {
                         id: hintDelay
                         interval: 400
-                        onTriggered: nightLight.showHint = true
+                        onTriggered: if (!root.nightLightMenuOpen) nightLight.showHint = true
+                    }
+                    PopupWindow {
+                        anchor.item: nightLight
+                        anchor.edges: Edges.Right | Edges.Bottom
+                        anchor.gravity: Edges.Right | Edges.Top
+                        anchor.margins.right: -4
+                        visible: root.nightLightMenuOpen && nightLight.visible
+                        implicitWidth: nightLightMenu.implicitWidth + 16
+                        implicitHeight: nightLightMenu.implicitHeight + 16
+                        color: root.surface
+                        Rectangle {
+                            anchors.fill: parent
+                            color: "transparent"
+                            border.color: root.outline
+                            Column {
+                                id: nightLightMenu
+                                anchors { left: parent.left; top: parent.top; margins: 8 }
+                                spacing: 4
+                                Text {
+                                    text: nightLight.stateText === "paused"
+                                        ? "Paused" + (nightLight.resumeText ? " until " + nightLight.resumeText : "")
+                                        : "Night Light on"
+                                    color: root.muted
+                                    font.family: root.uiFont
+                                    font.pixelSize: 10
+                                    bottomPadding: 2
+                                }
+                                Repeater {
+                                    model: [1, 4, 12]
+                                    delegate: EmberButton {
+                                        required property int modelData
+                                        width: 140
+                                        glyph: "󰏤"
+                                        iconSize: 12
+                                        label: "Pause " + modelData + (modelData === 1 ? " hour" : " hours")
+                                        onPressed: nightLight.pauseFor(modelData)
+                                    }
+                                }
+                                EmberButton {
+                                    visible: nightLight.stateText === "paused"
+                                    width: 140
+                                    glyph: "󰖙"
+                                    glyphColor: root.amber
+                                    iconSize: 12
+                                    label: "Resume now"
+                                    onPressed: nightLight.pauseFor(0)
+                                }
+                            }
+                        }
                     }
                     PopupWindow {
                         anchor.item: nightLight
@@ -993,7 +1236,7 @@ tailscale status --json 2>/dev/null | jq -c '{state: .BackendState, auth: (.Auth
                 EmberButton { width: root.barWidth; height: 32; glyph: root.volumeIcon(); glyphColor: root.rose; iconSize: 14; chrome: false; compact: true; onPressed: root.toggle("audioOpen") }
                 EmberButton {
                     id: bellButton
-                    readonly property int count: root.visibleNotificationHistory.length
+                    readonly property int count: root.notificationCount
                     width: root.barWidth; height: 34
                     glyph: root.dnd ? "󰂛" : "󰂚"; glyphColor: root.muted; iconSize: 18
                     chrome: false; compact: true
@@ -1200,6 +1443,8 @@ tailscale status --json 2>/dev/null | jq -c '{state: .BackendState, auth: (.Auth
             anchors.horizontalCenter: parent.horizontalCenter
             y: topY
             radius: 5
+            // Padding and the divider must not fall through to the closing click.
+            MouseArea { anchors.fill: parent; acceptedButtons: Qt.AllButtons }
             color: "#f00e0207"
             border.color: root.outline
             border.width: 1
@@ -1244,6 +1489,7 @@ tailscale status --json 2>/dev/null | jq -c '{state: .BackendState, auth: (.Auth
     }
 
     PanelWindow {
+        WlrLayershell.layer: WlrLayer.Overlay
         visible: root.controlOpen; screen: bar.screen; anchors { top: true; left: true }
         margins { left: root.panelLeft } exclusiveZone: 0; focusable: false; implicitWidth: 360; implicitHeight: 400; color: "transparent"
         Rectangle { anchors.fill: parent; radius: 8; color: "#f018040a"; border.color: root.outline; border.width: 1
@@ -1264,27 +1510,24 @@ tailscale status --json 2>/dev/null | jq -c '{state: .BackendState, auth: (.Auth
         }
     }
 
-    // Disabled for the compact status panels: a full-screen layer shell surface
-    // can sit above their controls under Hyprland and swallow pointer input.
-    PanelWindow {
-        visible: false
-        screen: bar.screen
-        anchors { top: true; bottom: true; left: true; right: true }
-        exclusiveZone: 0
-        focusable: false
-        color: "transparent"
-        MouseArea { anchors { fill: parent; leftMargin: root.barWidth } onClicked: root.closePanels() }
-    }
-
-    // Unpinned, a transparent full-screen surface closes the centre on an
-    // outside click. It is a separate surface so pinning never resizes the
-    // panel itself; Hyprland's layer animation would stretch the panel's dark
-    // background across the screen while the surface shrank.
-    PanelWindow {
-        visible: root.notificationsOpen && !root.notificationsPinned; screen: bar.screen
-        anchors { top: true; bottom: true; left: true; right: true }
-        exclusiveZone: 0; focusable: false; color: "transparent"
-        MouseArea { anchors.fill: parent; onClicked: root.notificationsOpen = false }
+    // One transparent catcher per screen closes whatever is open on an outside
+    // click. Top layer: panels sit above it on the Overlay layer, and the
+    // bar's popouts are popups, which Hyprland puts above every layer. It
+    // respects the bar's exclusive zone, so the bar stays clickable. Separate
+    // from the panels so pinning never resizes one; Hyprland's layer animation
+    // would stretch its background across the screen.
+    Variants {
+        model: Quickshell.screens
+        PanelWindow {
+            required property var modelData
+            screen: modelData
+            // The launcher is full-screen and handles clicks on its own screen.
+            visible: root.dismissableOpen || (root.launcherOpen && modelData !== bar.screen)
+            anchors { top: true; bottom: true; left: true; right: true }
+            exclusiveZone: 0; focusable: false; color: "transparent"
+            WlrLayershell.namespace: "ember-click-catcher"
+            MouseArea { anchors.fill: parent; acceptedButtons: Qt.AllButtons; onClicked: root.dismissAll() }
+        }
     }
 
     PanelWindow {
@@ -1307,19 +1550,80 @@ tailscale status --json 2>/dev/null | jq -c '{state: .BackendState, auth: (.Auth
                 ListView {
                     id: notificationList
                     Layout.fillWidth: true; Layout.fillHeight: true; clip: true; spacing: 7
-                    // Newest first; the server tracks notifications in arrival order.
-                    // ScriptModel diffs the array, so dismissing one entry removes just that
-                    // row instead of resetting the view (and scroll position) to the top.
-                    model: ScriptModel { values: [...root.visibleNotificationHistory].reverse() }
+                    // Newest first, with duplicate copies merged and busy apps grouped
+                    // (see notificationRows). ScriptModel matches rows by key, so
+                    // dismissing one entry removes just that row instead of resetting
+                    // the view (and scroll position) to the top.
+                    model: ScriptModel { objectProp: "key"; values: root.notificationRows }
                     delegate: Item {
                         id: notificationRow
+                        // A row from root.notificationRows: an entry or a group header.
                         required property var modelData
                         property bool expanded: false
-                        readonly property bool critical: modelData.urgency === NotificationUrgency.Critical
-                        readonly property bool unread: (root.notificationTimes[modelData.id] || 0) > root.notificationsSeenMs
-                        readonly property string source: root.notificationSourceName(modelData)
-                        width: notificationList.width; implicitHeight: notificationBody.implicitHeight + 20
-                        Rectangle { id: notificationCard; anchors { left: parent.left; top: parent.top; bottom: parent.bottom; right: notificationDismissTile.left; rightMargin: 3 } radius: 4
+                        readonly property bool isGroup: modelData.kind === "group"
+                        readonly property bool nested: !!modelData.nested
+                        readonly property var group: isGroup ? root.notificationClusters.groups[modelData.group] || null : null
+                        readonly property var entry: isGroup ? null : root.notificationClusters.entries[modelData.id] || null
+                        // The notification the card shows; a group shows its newest.
+                        readonly property var n: entry ? entry.n : group ? group.newest : null
+                        // What the entry card binds to; a blank stand-in while a row is
+                        // being removed keeps its bindings from reading a missing object.
+                        readonly property var card: n || ({ id: -1, appName: "", summary: "", body: "", actions: [], hints: ({}) })
+                        // Every notification a dismiss on this row closes, copies included.
+                        readonly property var copies: entry ? entry.copies : group ? group.copies : []
+                        readonly property bool critical: isGroup ? copies.some(c => c.urgency === NotificationUrgency.Critical) : !!n && n.urgency === NotificationUrgency.Critical
+                        readonly property bool unread: copies.some(c => (root.notificationTimes[c.id] || 0) > root.notificationsSeenMs)
+                        readonly property var sources: entry ? entry.sources : group ? group.sources : []
+                        // Merged copies list every source; a single copy keeps the old
+                        // rule of naming only other machines.
+                        readonly property string source: sources.length > 1 ? sources.join(" · ") : isGroup ? sources.join("") : root.notificationSourceName(n)
+                        width: notificationList.width
+                        implicitHeight: n ? (isGroup ? groupBody.implicitHeight : notificationBody.implicitHeight) + 20 : 0
+                        // Group header: app, sources, count and the newest summary.
+                        // Click toggles the group; right click dismisses all of it.
+                        Rectangle {
+                            id: groupCard
+                            visible: notificationRow.isGroup && !!notificationRow.n
+                            anchors { left: parent.left; top: parent.top; bottom: parent.bottom; right: notificationDismissTile.left; rightMargin: 3 } radius: 4
+                            readonly property bool open: notificationRow.isGroup && !!root.expandedNotificationGroups[notificationRow.modelData.group]
+                            color: groupMouse.containsMouse ? "#2f0915" : root.surfaceRaised
+                            border.color: notificationRow.critical || groupMouse.containsMouse || groupCard.open ? root.ember : "#5e0e22"
+                            MouseArea {
+                                id: groupMouse
+                                anchors.fill: parent; hoverEnabled: true; acceptedButtons: Qt.LeftButton | Qt.RightButton
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: mouse => {
+                                    if (mouse.button === Qt.RightButton) root.queueDismiss(notificationRow.copies);
+                                    else root.toggleNotificationGroup(notificationRow.modelData.group);
+                                }
+                            }
+                            Rectangle { visible: notificationRow.critical; anchors { left: parent.left; top: parent.top; bottom: parent.bottom } width: 3; radius: 2; color: root.ember }
+                            Rectangle { visible: notificationRow.unread && !notificationRow.critical; anchors { left: parent.left; top: parent.top; bottom: parent.bottom; topMargin: 10; bottomMargin: 10 } width: 2; radius: 1; color: root.hot }
+                            RowLayout { id: groupBody; anchors { left: parent.left; right: parent.right; top: parent.top; margins: 10 } spacing: 9
+                                Item {
+                                    readonly property string iconSource: notificationRow.isGroup && notificationRow.n ? root.notificationIconSource(notificationRow.n) : ""
+                                    implicitWidth: 28; implicitHeight: 28
+                                    IconImage { anchors.fill: parent; visible: parent.iconSource !== ""; source: parent.iconSource }
+                                    Rectangle { anchors.fill: parent; visible: parent.iconSource === ""; radius: 4; color: "#3a0a1a"; border.color: root.outline
+                                        Text { anchors.centerIn: parent; text: "󰂚"; color: root.ember; font.pixelSize: 16 }
+                                    }
+                                }
+                                ColumnLayout { Layout.fillWidth: true; spacing: 3
+                                    RowLayout { Layout.fillWidth: true; spacing: 6
+                                        Text { text: notificationRow.isGroup && notificationRow.n ? root.notificationAppName({ appName: root.notificationBaseAppName(notificationRow.n) }) : ""; textFormat: Text.PlainText; color: root.rose; font.family: root.uiFont; font.bold: true; font.pixelSize: 12; elide: Text.ElideRight; Layout.maximumWidth: 180 }
+                                        Text { text: notificationRow.source !== "" ? "· " + notificationRow.source : ""; textFormat: Text.PlainText; color: root.statusText; opacity: 0.7; font.family: root.uiFont; font.pixelSize: 10; elide: Text.ElideRight; Layout.fillWidth: true }
+                                        Rectangle { color: notificationRow.unread ? root.hot : "#3a0a1a"; radius: height / 2; implicitWidth: Math.max(implicitHeight, groupCount.implicitWidth + 10); implicitHeight: groupCount.implicitHeight + 4
+                                            Text { id: groupCount; anchors.centerIn: parent; text: notificationRow.group ? notificationRow.group.members.length : ""; color: notificationRow.unread ? root.ink : root.rose; font.family: root.uiFont; font.bold: true; font.pixelSize: 10 }
+                                        }
+                                        Text { text: groupCard.open ? "▴" : "▾"; color: groupMouse.containsMouse ? root.hot : root.statusText; font.pixelSize: 11 }
+                                    }
+                                    Text { text: notificationRow.isGroup && notificationRow.n ? notificationRow.n.summary || notificationRow.n.body : ""; textFormat: Text.PlainText; color: root.muted; font.family: root.uiFont; font.pixelSize: 11; Layout.fillWidth: true; elide: Text.ElideRight; maximumLineCount: 1 }
+                                }
+                            }
+                        }
+                        // Entries inside an open group sit indented under its header.
+                        Rectangle { visible: notificationRow.nested; anchors { left: parent.left; leftMargin: 5; top: parent.top; bottom: parent.bottom } width: 2; radius: 1; color: root.outline }
+                        Rectangle { id: notificationCard; visible: !notificationRow.isGroup && !!notificationRow.n; anchors { left: parent.left; leftMargin: notificationRow.nested ? 14 : 0; top: parent.top; bottom: parent.bottom; right: notificationDismissTile.left; rightMargin: 3 } radius: 4
                         color: cardMouse.containsMouse ? "#2f0915" : root.surfaceRaised
                         border.color: notificationRow.critical || cardMouse.containsMouse ? root.ember : "#5e0e22"
                         // Left click runs the app's default action; right click dismisses
@@ -1327,12 +1631,16 @@ tailscale status --json 2>/dev/null | jq -c '{state: .BackendState, auth: (.Auth
                         MouseArea {
                             id: cardMouse
                             anchors.fill: parent; hoverEnabled: true; acceptedButtons: Qt.LeftButton | Qt.RightButton
-                            cursorShape: root.hasDefaultAction(notificationRow.modelData) ? Qt.PointingHandCursor : Qt.ArrowCursor
+                            cursorShape: root.hasDefaultAction(notificationRow.card) ? Qt.PointingHandCursor : Qt.ArrowCursor
                             onClicked: mouse => {
-                                const n = notificationRow.modelData;
-                                if (mouse.button === Qt.RightButton)
-                                    root.queueDismiss(root.visibleNotificationHistory.filter(o => root.sameNotificationSource(o, n)));
-                                else
+                                const n = notificationRow.card;
+                                if (mouse.button === Qt.RightButton) {
+                                    let list = [];
+                                    const entries = root.notificationClusters.entries;
+                                    for (const id in entries)
+                                        if (root.sameNotificationSource(entries[id].n, n)) list = list.concat(entries[id].copies);
+                                    root.queueDismiss(list);
+                                } else
                                     root.invokeDefaultAction(n);
                             }
                         }
@@ -1340,7 +1648,7 @@ tailscale status --json 2>/dev/null | jq -c '{state: .BackendState, auth: (.Auth
                         Rectangle { visible: notificationRow.unread && !notificationRow.critical; anchors { left: parent.left; top: parent.top; bottom: parent.bottom; topMargin: 10; bottomMargin: 10 } width: 2; radius: 1; color: root.hot }
                         RowLayout { id: notificationBody; anchors { left: parent.left; right: parent.right; top: parent.top; margins: 10 } spacing: 9
                             Item {
-                                readonly property string iconSource: root.notificationIconSource(notificationRow.modelData)
+                                readonly property string iconSource: root.notificationIconSource(notificationRow.card)
                                 implicitWidth: 28; implicitHeight: 28
                                 IconImage { anchors.fill: parent; visible: parent.iconSource !== ""; source: parent.iconSource }
                                 Rectangle { anchors.fill: parent; visible: parent.iconSource === ""; radius: 4; color: "#3a0a1a"; border.color: root.outline
@@ -1349,19 +1657,19 @@ tailscale status --json 2>/dev/null | jq -c '{state: .BackendState, auth: (.Auth
                             }
                             ColumnLayout { Layout.fillWidth: true; spacing: 3
                                 RowLayout { Layout.fillWidth: true; spacing: 6
-                                    Text { text: root.notificationAppName(notificationRow.modelData); textFormat: Text.PlainText; color: root.muted; font.family: root.uiFont; font.pixelSize: 10; elide: Text.ElideRight; Layout.maximumWidth: implicitWidth; Layout.fillWidth: true }
+                                    Text { text: root.notificationAppName(notificationRow.card); textFormat: Text.PlainText; color: root.muted; font.family: root.uiFont; font.pixelSize: 10; elide: Text.ElideRight; Layout.maximumWidth: implicitWidth; Layout.fillWidth: true }
                                     Text { visible: notificationRow.source !== ""; text: "· " + notificationRow.source; textFormat: Text.PlainText; color: root.statusText; opacity: 0.7; font.family: root.uiFont; font.pixelSize: 10 }
                                     Item { Layout.fillWidth: true }
                                     Rectangle { visible: notificationRow.critical; color: root.ember; radius: 2; implicitWidth: criticalLabel.implicitWidth + 10; implicitHeight: criticalLabel.implicitHeight + 2
                                         Text { id: criticalLabel; anchors.centerIn: parent; text: "CRITICAL"; color: "white"; font.family: root.uiFont; font.bold: true; font.pixelSize: 9 }
                                     }
-                                    Text { text: root.notificationTimestamp(notificationRow.modelData && notificationRow.modelData.hints ? root.notificationTimes[notificationRow.modelData.id] || Number(notificationRow.modelData.hints["x-edge-kvm-posted-ms"]) || 0 : 0); color: root.statusText; font.family: root.uiFont; font.pixelSize: 9 }
+                                    Text { text: root.notificationTimestamp(notificationRow.card && notificationRow.card.hints ? root.notificationTimes[notificationRow.card.id] || Number(notificationRow.card.hints["x-edge-kvm-posted-ms"]) || 0 : 0); color: root.statusText; font.family: root.uiFont; font.pixelSize: 9 }
                                 }
-                                Text { text: notificationRow.modelData.summary; textFormat: Text.PlainText; color: root.rose; font.family: root.uiFont; font.bold: true; font.pixelSize: 12; Layout.fillWidth: true; wrapMode: Text.Wrap }
+                                Text { text: notificationRow.card.summary; textFormat: Text.PlainText; color: root.rose; font.family: root.uiFont; font.bold: true; font.pixelSize: 12; Layout.fillWidth: true; wrapMode: Text.Wrap }
                                 Text {
                                     id: notificationBodyText
-                                    visible: notificationRow.modelData.body.length > 0
-                                    text: root.notificationBodyMarkup(notificationRow.modelData.body)
+                                    visible: notificationRow.card.body.length > 0
+                                    text: root.notificationBodyMarkup(notificationRow.card.body)
                                     textFormat: Text.StyledText; linkColor: root.hot
                                     color: root.muted; font.family: root.uiFont; font.pixelSize: 11; Layout.fillWidth: true; wrapMode: Text.Wrap
                                     maximumLineCount: notificationRow.expanded ? 1000 : 4; elide: Text.ElideRight
@@ -1379,7 +1687,7 @@ tailscale status --json 2>/dev/null | jq -c '{state: .BackendState, auth: (.Auth
                                     visible: actionRepeater.count > 0
                                     Repeater {
                                         id: actionRepeater
-                                        model: [...notificationRow.modelData.actions].filter(a => a.identifier !== "default" && a.text)
+                                        model: [...notificationRow.card.actions].filter(a => a.identifier !== "default" && a.text)
                                         delegate: Rectangle {
                                             required property var modelData
                                             implicitWidth: actionText.implicitWidth + 16; implicitHeight: 20; radius: 2
@@ -1397,7 +1705,7 @@ tailscale status --json 2>/dev/null | jq -c '{state: .BackendState, auth: (.Auth
                         // keep dismissing the next card as it moves up.
                         Rectangle { id: notificationDismissTile; width: 30; anchors { top: parent.top; bottom: parent.bottom; right: parent.right } radius: 4
                             color: root.surfaceRaised; border.color: "#5e0e22"
-                            EmberButton { glyph: "󰅖"; compact: true; anchors { fill: parent; margins: 1 } onPressed: root.queueDismiss([notificationRow.modelData]) }
+                            EmberButton { glyph: "󰅖"; compact: true; anchors { fill: parent; margins: 1 } onPressed: root.queueDismiss(notificationRow.copies) }
                         }
                     }
                     Text { anchors.centerIn: parent; visible: notificationList.count === 0; text: "Nothing to see here"; color: root.muted; font.family: root.uiFont; font.pixelSize: 13 }
@@ -1427,6 +1735,7 @@ tailscale status --json 2>/dev/null | jq -c '{state: .BackendState, auth: (.Auth
     }
 
     PanelWindow {
+        WlrLayershell.layer: WlrLayer.Overlay
         visible: root.audioOpen; screen: bar.screen; anchors { top: true; bottom: true; left: true }
         margins { left: root.panelLeft } exclusiveZone: 0; focusable: false; implicitWidth: 360; color: "transparent"
         Rectangle { anchors.fill: parent; radius: 0; color: "#f00e0207"; border.color: "transparent"
@@ -1475,15 +1784,7 @@ tailscale status --json 2>/dev/null | jq -c '{state: .BackendState, auth: (.Auth
     // so its own controls stay above the catcher. Excludes the bar so tray
     // icons stay clickable while the panel is open.
     PanelWindow {
-        visible: root.networkOpen; screen: bar.screen
-        anchors { top: true; bottom: true; left: true; right: true }
-        exclusiveZone: 0; focusable: false; color: "transparent"
-        MouseArea { anchors { fill: parent; leftMargin: root.barWidth } onClicked: root.networkOpen = false }
-    }
-
-    PanelWindow {
         visible: root.networkOpen; screen: bar.screen; anchors { top: true; left: true }
-        // Above the click catcher (Top layer).
         WlrLayershell.layer: WlrLayer.Overlay
         margins { left: root.panelLeft } exclusiveZone: 0; focusable: false; implicitWidth: 360; implicitHeight: networkColumn.implicitHeight + 28; color: "transparent"
         Rectangle { anchors.fill: parent; radius: 0; color: "#f00e0207"; border.color: "transparent"
@@ -1579,6 +1880,7 @@ tailscale status --json 2>/dev/null | jq -c '{state: .BackendState, auth: (.Auth
 
     PanelWindow {
         id: bluetoothPanel
+        WlrLayershell.layer: WlrLayer.Overlay
         visible: root.bluetoothOpen; screen: bar.screen; anchors { top: true; left: true }
         margins { left: root.panelLeft } exclusiveZone: 0; focusable: false; implicitWidth: 286; color: "transparent"
         // Grow with the device list; past the screen height, scroll instead.
@@ -1615,6 +1917,7 @@ tailscale status --json 2>/dev/null | jq -c '{state: .BackendState, auth: (.Auth
     }
 
     PanelWindow {
+        WlrLayershell.layer: WlrLayer.Overlay
         visible: root.calendarOpen; screen: bar.screen; anchors { top: true; left: true }
         margins { left: root.panelLeft } exclusiveZone: 0; focusable: false; implicitWidth: 260; implicitHeight: 160; color: "transparent"
         Rectangle { anchors.fill: parent; radius: 4; color: "#f00e0207"; border.color: "transparent"
@@ -1657,6 +1960,7 @@ tailscale status --json 2>/dev/null | jq -c '{state: .BackendState, auth: (.Auth
     }
 
     PanelWindow {
+        WlrLayershell.layer: WlrLayer.Overlay
         visible: root.mediaOpen; screen: bar.screen; anchors { top: true; left: true }
         margins { left: root.panelLeft } exclusiveZone: 0; focusable: false; implicitWidth: 390; implicitHeight: 255; color: "transparent"
         Rectangle { anchors.fill: parent; radius: 8; color: "#f018040a"; border.color: root.outline
