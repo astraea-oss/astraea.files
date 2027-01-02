@@ -1,0 +1,13 @@
+# Do not restart this while a Wine/Proton app is running: Wine docks its tray
+# icon again but never delivers clicks to it until that app is restarted.
+[Unit]
+Description=Bridge XEmbed tray icons (Wine/Proton) into the StatusNotifier tray
+PartOf=graphical-session.target
+After=graphical-session.target
+ConditionFileIsExecutable=/usr/bin/xembedsniproxy
+
+[Service]
+ExecStart=/usr/bin/xembedsniproxy
+Slice=background.slice
+Restart=always
+RestartSec=2

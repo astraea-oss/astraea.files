@@ -36,9 +36,11 @@ profile_now() {
     ' "$config"
 }
 
+# Prints the state word; while paused, also the resume time (Unix seconds).
 show_status() {
     if systemctl --user is-active --quiet "$timer"; then
-        echo paused
+        resume_at=$(systemctl --user show "$timer" -p NextElapseUSecRealtime --timestamp=unix --value)
+        echo "paused ${resume_at#@}"
     elif systemctl --user is-active --quiet "$service"; then
         if [ "$(profile_now)" = identity ]; then echo daytime; else echo scheduled; fi
     else
@@ -46,32 +48,65 @@ show_status() {
     fi
 }
 
+lock() {
+    exec 9>"${XDG_RUNTIME_DIR:?}/ember-hyprsunset.lock"
+    flock 9
+}
+
+resume() {
+    systemctl --user start "$service"
+    systemctl --user stop "$timer"
+}
+
+# Pause for $1 seconds from now. While already paused this replaces the
+# resume time; while the schedule is not filtering there is nothing to pause.
+pause_for() {
+    if systemctl --user is-active --quiet "$timer"; then
+        systemctl --user stop "$timer"
+    elif ! systemctl --user is-active --quiet "$service" || [ "$(profile_now)" = identity ]; then
+        return 0
+    fi
+    resume_at=$(($(date +%s) + $1))
+    # Arm the resume before stopping the filter. A calendar timer can still
+    # fire on wake if the deadline passed during suspend.
+    systemd-run --user --quiet --collect --unit="$resume_unit" --on-calendar="@$resume_at" \
+        --timer-property=AccuracySec=1s \
+        --timer-property=RemainAfterElapse=no \
+        --timer-property=PartOf=graphical-session.target \
+        /usr/bin/systemctl --user start "$service"
+    if systemctl --user is-active --quiet "$service" && ! systemctl --user stop "$service"; then
+        systemctl --user stop "$timer"
+        return 1
+    fi
+}
+
 case "${1:-}" in
     status)
         show_status
         ;;
+    # Left click: resume if paused, otherwise pause for an hour.
     toggle)
-        exec 9>"${XDG_RUNTIME_DIR:?}/ember-hyprsunset.lock"
-        flock 9
-
+        lock
         if systemctl --user is-active --quiet "$timer"; then
-            systemctl --user start "$service"
-            systemctl --user stop "$timer"
-        elif systemctl --user is-active --quiet "$service" && [ "$(profile_now)" != identity ]; then
-            resume_at=$(($(date +%s) + 3600))
-            # Arm the resume before stopping the filter. A calendar timer
-            # can still fire on wake if the deadline passed during suspend.
-            systemd-run --user --quiet --collect --unit="$resume_unit" --on-calendar="@$resume_at" \
-                --timer-property=AccuracySec=1s \
-                --timer-property=RemainAfterElapse=no \
-                --timer-property=PartOf=graphical-session.target \
-                /usr/bin/systemctl --user start "$service"
-            if ! systemctl --user stop "$service"; then
-                systemctl --user stop "$timer"
-                exit 1
-            fi
+            resume
+        else
+            pause_for 3600
         fi
-
+        show_status
+        ;;
+    pause)
+        case "${2:-}" in
+            ''|*[!0-9]*) exit 2 ;;
+        esac
+        lock
+        pause_for "$2"
+        show_status
+        ;;
+    resume)
+        lock
+        if systemctl --user is-active --quiet "$timer"; then
+            resume
+        fi
         show_status
         ;;
     *) exit 2 ;;

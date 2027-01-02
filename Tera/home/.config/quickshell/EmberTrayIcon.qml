@@ -18,6 +18,12 @@ MouseArea {
         let point = trayButton.mapToItem(null, trayButton.width, 0);
         item.display(menuWindow, point.x, point.y);
     }
+    // Items bridged from XEmbed (Wine/Proton) have no menu, and the app may
+    // answer either click with a menu window of its own. The helper warns
+    // Hyprland first so that menu opens at the cursor instead of centred.
+    function clickWithoutMenu(action) {
+        Quickshell.execDetached(["python3", Quickshell.shellPath("tray-context-menu.py"), item.id, action]);
+    }
     onClicked: function(mouse) {
         // Middle-click, or any left-click while the popout is in edit mode,
         // moves the icon between the bar and the popout. (Ctrl+click cannot
@@ -26,9 +32,11 @@ MouseArea {
             if (item) shell.toggleTrayHidden(item.id);
         } else if (mouse.button === Qt.LeftButton) {
             if (item.onlyMenu) trayButton.openNativeMenu();
+            else if (!item.hasMenu) trayButton.clickWithoutMenu("activate");
             else item.activate();
         } else if (mouse.button === Qt.RightButton) {
-            trayButton.openNativeMenu();
+            if (item && item.hasMenu) trayButton.openNativeMenu();
+            else if (item) trayButton.clickWithoutMenu("menu");
         }
     }
     Rectangle {

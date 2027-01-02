@@ -26,6 +26,9 @@ local main_mod = "SUPER"
 local smart_scroll_nav = require("/home/tera/.config/hypr/smart_scroll_nav.lua")
 local column_widths = require("/home/tera/.config/hypr/column_widths.lua")
 local agent_focus = require("/home/tera/.config/hypr/agent_focus.lua")
+local tray_menus = require("/home/tera/.config/hypr/tray_menus.lua")
+-- Global so quickshell/tray-context-menu.py can call `hyprctl dispatch TrayMenus.expect`.
+TrayMenus = tray_menus
 
 -------------------
 ---- AUTOSTART ----
@@ -40,6 +43,10 @@ hl.on("hyprland.start", function()
     hl.exec_cmd("systemctl --user start plasma-polkit-agent.service")
     hl.exec_cmd("gnome-keyring-daemon --start --components=secrets")
     hl.exec_cmd("qs --daemonize --no-duplicate")
+    -- Bridge XEmbed tray icons (Wine/Proton launchers) into the Quickshell
+    -- tray as StatusNotifierItems. Without it Wine draws its own fallback
+    -- tray strip. A user service, so it restarts if it dies.
+    hl.exec_cmd("systemctl --user start xembedsniproxy.service")
     hl.exec_cmd("uwsm app -- env QT_QPA_PLATFORM=wayland flameshot")
     hl.exec_cmd("sleep 5 && env XDG_CURRENT_DESKTOP=Unity /opt/piavpn/bin/pia-client")
 end)
@@ -258,6 +265,13 @@ hl.on("window.open_early", agent_focus.handle_open_early)
 hl.on("window.open", agent_focus.handle_open)
 hl.on("window.destroy", agent_focus.handle_destroy)
 
+-- Wine/Proton tray menus open at the cursor and close on focus loss; see
+-- tray_menus.lua.
+hl.on("window.open", tray_menus.handle_open)
+hl.on("window.active", tray_menus.handle_active)
+hl.on("window.close", tray_menus.handle_close)
+hl.on("window.destroy", tray_menus.handle_close)
+
 -- EDIT ME: Add any per-monitor window rules here once you have chosen outputs.
 
 hl.window_rule({
@@ -315,6 +329,31 @@ hl.window_rule({
     opacity = "1.0 override 1.0 override",
 })
 
+-- xembedsniproxy holds each XEmbed tray icon in a small container window and
+-- moves it under the pointer to pass clicks on. KDE keeps it invisible;
+-- here it would show as a black square, so make it transparent and inert.
+hl.window_rule({
+    name = "xembedsniproxy-container",
+    match = { class = "^xembedsniproxy$" },
+    opacity = "0.0 override 0.0 override",
+    no_focus = true,
+    no_anim = true,
+    no_blur = true,
+    no_shadow = true,
+    no_dim = true,
+    border_size = 0,
+})
+
+-- Wine's fallback system tray: an untitled strip it draws when no XEmbed
+-- tray exists (xembedsniproxy not running yet). Park it on a special
+-- workspace instead of leaving it over the bar; `special:wine-tray` shows it.
+hl.window_rule({
+    name = "wine-fallback-tray-hide",
+    match = { class = "^steam_app_\\d+$", title = "^$", xwayland = true, float = true },
+    workspace = "special:wine-tray silent",
+    no_initial_focus = true,
+})
+
 -- Endfield's login UI is a separate Wine window, not a scrolling column.
 hl.window_rule({
     name = "endfield-login-popup",
@@ -328,6 +367,10 @@ hl.window_rule({
     -- fullscreen from each other in a loop. Floating already draws above it.
     suppress_event = "fullscreen maximize",
 })
+
+-- Keep after the other window rules: it cancels their centring for a Wine
+-- tray menu. See tray_menus.lua.
+tray_menus.setup()
 
 hl.window_rule({
     name = "endfield-game-opaque",

@@ -32,7 +32,31 @@ The arrow under the tray opens an overflow popout. Click **Edit** in it, then
 click icons to move them between the bar and the popout (middle-click also
 works). Hidden icons are saved to `~/.config/quickshell/tray.ini`, which is not
 captured here. The Night Light pause button only shows while the
-`hyprsunset.conf` schedule is filtering, or while it is paused.
+`hyprsunset.conf` schedule is filtering, or while it is paused. Right-click it to
+pause for 1, 4 or 12 hours.
+
+Wine/Proton apps use old XEmbed tray icons. Install `xembedsniproxy` (AUR)
+so they show in this tray; Hyprland starts `xembedsniproxy.service` at login.
+Without it, Wine's fallback tray strip is moved to the `special:wine-tray`
+workspace. These icons
+have no menu of their own: clicking one runs `tray-context-menu.py`,
+which asks the app to open its menu. Hyprland's `tray_menus.lua` opens that menu
+at the cursor and closes it when focus moves elsewhere. `xembedsniproxy`'s
+container window is made transparent.
+
+Each click on a Wine icon is preceded by a middle click, because Wine drops a
+click that arrives right after the icon moves. Don't restart
+`xembedsniproxy.service` while a Wine app is running: its icon comes back but
+ignores clicks until the app restarts.
+
+### Quickshell notifications
+
+When the same message arrives from several sources (phone, Lua, Tera) within
+3 minutes, it shows as one card that lists every source. It pops up only once,
+and dismissing the card closes every copy. An app with more than 20 entries
+collapses into one group row: click it to expand, and right-click it or use ✕
+to dismiss the whole group. A burst of notifications from one app shares a
+single popup with a count.
 
 ### Machine-specific notes
 
